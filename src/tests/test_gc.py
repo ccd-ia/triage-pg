@@ -342,3 +342,80 @@ def test_archive_is_idempotent_and_fails_on_unknown(triage_db):
 
     with pytest.raises(ValueError, match="no such experiment"):
         archive_experiment(triage_db, "ghost")
+
+
+# ------------------------------------------------------------------ feature slices (#105)
+
+
+def _slice(pool, run_id, tag: str, tmp_path):
+    """A built feature slice: no input edges, a real file under features/."""
+    from triage.artifacts import begin_slice
+
+    deriv = derive("feature_group", {"slice": tag}, source_pins=PINS)
+    path = tmp_path / "features" / f"{tag}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"slice")
+    assert begin_slice(
+        pool,
+        deriv,
+        config={"slice": tag},
+        source_pins=PINS,
+        engine_versions={},
+        run_id=run_id,
+    )
+    mark_built(pool, deriv.id, output_ref=str(path))
+    return deriv
+
+
+def _matrix_over(pool, run_id, tag, parents):
+    deriv = derive("matrix", {"m": tag}, parents=parents, source_pins=PINS)
+    begin_artifact(
+        pool,
+        deriv,
+        "matrix",
+        {"m": tag},
+        source_pins=PINS,
+        run_id=run_id,
+        parents=[p.id for p in parents],
+    )
+    mark_built(pool, deriv.id, output_ref=f"/nonexistent/{tag}.parquet")
+    return deriv
+
+
+def test_slices_of_a_live_matrix_stay_and_go_with_it(triage_db, tmp_path):
+    exp_a = make_experiment(triage_db, "exp-a")
+    exp_b = make_experiment(triage_db, "exp-b")
+    run_a, run_b = make_run(triage_db, exp_a), make_run(triage_db, exp_b)
+
+    # grid A and grid B: different cohorts, one shared slice date
+    cohort_a = build(
+        triage_db, derive("cohort", {"grid": "a"}, source_pins=PINS), "cohort", {}
+    )
+    cohort_b = build(
+        triage_db, derive("cohort", {"grid": "b"}, source_pins=PINS), "cohort", {}
+    )
+    only_a = _slice(triage_db, run_a, "2014-01-01", tmp_path)
+    shared = _slice(triage_db, run_a, "2014-02-01", tmp_path)
+    matrix_a = _matrix_over(triage_db, run_a, "a", [only_a, shared, cohort_a])
+    matrix_b = _matrix_over(triage_db, run_b, "b", [shared, cohort_b])
+    record_use(triage_db, run_a, [cohort_a.id, only_a.id, shared.id, matrix_a.id])
+    record_use(triage_db, run_b, [cohort_b.id, shared.id, matrix_b.id])
+
+    assert gc_candidates(triage_db) == []  # both experiments live
+
+    archive_experiment(triage_db, exp_a)
+    dead = {row["artifact_id"] for row in gc_candidates(triage_db)}
+    # With no cohort edge, grid A's cohort is collectable while the shared slice stays
+    # live through grid B's matrix.
+    assert dead == {cohort_a.id, only_a.id, matrix_a.id}
+
+    external = collect(triage_db, sorted(dead))
+    slice_items = [item for item in external if item["kind"] == "feature_group"]
+    only_a_file = str(tmp_path / "features" / "2014-01-01.parquet")
+    assert [item["output_ref"] for item in slice_items] == [only_a_file]
+    assert delete_outputs(None, slice_items)["deleted"] == [only_a_file]
+    assert (tmp_path / "features" / "2014-02-01.parquet").exists()
+
+    assert set(purge(triage_db)) == dead
+    shared_row = get_artifact(triage_db, shared.id)
+    assert shared_row is not None and shared_row["status"] == "built"

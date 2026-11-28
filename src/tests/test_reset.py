@@ -389,3 +389,47 @@ def test_cli_all_with_confirm_and_bump(reset_cli, seeded):
         pool,
         "select array_agg(version_label order by registered_at) from triage.source_versions",
     ) == ["v1", "reload-2026-11"]
+
+
+def test_scoped_reset_keeps_the_slices_another_experiment_reaches(triage_db, tmp_path):
+    """Feature slices (#105) are file-backed: a reset deletes the ones nothing else uses."""
+    from triage.artifacts import begin_slice
+
+    pool = triage_db
+    runs = []
+    with pool.connection() as conn:
+        for tag in ("exp-a", "exp-b"):
+            conn.execute(
+                "insert into triage.experiments (experiment_hash, config, problem_type)"
+                " values (%(h)s, '{}', 'classification')",
+                {"h": tag},
+            )
+            runs.append(
+                str(
+                    conn.execute(
+                        "insert into triage.runs (experiment_hash, profile)"
+                        " values (%(h)s, 'local') returning run_id",
+                        {"h": tag},
+                    ).fetchone()["run_id"]
+                )
+            )
+    files = {}
+    ids = {}
+    for tag in ("only-a", "shared"):
+        deriv = derive("feature_group", {"slice": tag}, source_pins=PINS)
+        path = tmp_path / "features" / f"{tag}.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"s")
+        begin_slice(
+            pool, deriv, config={}, source_pins=PINS, engine_versions={}, run_id=runs[0]
+        )
+        mark_built(pool, deriv.id, output_ref=str(path))
+        files[tag], ids[tag] = path, deriv.id
+    record_use(pool, runs[0], [ids["only-a"], ids["shared"]])
+    record_use(pool, runs[1], [ids["shared"]])
+
+    result = reset_results(pool, ResetScope(experiments=("exp-a",)), dry_run=False)
+    assert result.external == [str(files["only-a"])]
+    delete_external(result)
+    assert not files["only-a"].exists()
+    assert files["shared"].exists()
