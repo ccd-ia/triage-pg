@@ -65,11 +65,12 @@ def _notify_run_progress(
     conn.execute("select pg_notify('run_progress', %(p)s)", {"p": payload})
 
 
-# A feature_group consumed inline as Arrow (the current featurizer→matrix seam,
-# ADR-0008) has no materialized output of its own — its columns land in the
-# matrix Parquet. We still record the artifact for provenance/identity, marking
-# it built with this sentinel ``output_ref`` so GC knows there is nothing to
-# delete (no in-PG slice, no file). The writer lives in ``adapters/matrix.py``.
+# Before feature slices (#105), a feature_group was consumed inline as Arrow and
+# had no output of its own: its columns landed in the matrix Parquet, and the row
+# was marked built with this sentinel ``output_ref``. New builds store one Parquet
+# slice per as_of_date (``adapters/feature_slices.py``) with a real URI. Rows
+# written before the upgrade keep the sentinel, so GC and reset still recognize it
+# as "nothing to delete".
 FEATURE_GROUP_OUTPUT_REF = "featurizer:feature_group"
 
 
@@ -191,6 +192,82 @@ def begin_artifact(
                 {"id": derivation.id, "parent": parent_id},
             )
     return dict(returned_row(row))
+
+
+def begin_slice(
+    pool: DictRowPool,
+    derivation: Derivation,
+    *,
+    config: Mapping[str, Any],
+    source_pins: Mapping[str, str | None] | None,
+    engine_versions: Mapping[str, str] | None,
+    run_id: str,
+    reclaim_built: bool = False,
+) -> bool:
+    """Claim a feature slice for building; ``False`` when another run already built it.
+
+    Unlike :func:`begin_artifact`, this never demotes a row another run has built: two runs
+    sharing a slice would otherwise flip each other's finished work back to 'building'. A
+    row is taken over only when it is not built, when it is volatile and was built by an
+    earlier run (stale by definition), or when the caller saw that its file is missing
+    (``reclaim_built``). A slice has no input edges, so none are written.
+    """
+    with pool.connection() as conn:
+        row = conn.execute(
+            """
+                insert into triage.artifacts
+                    (artifact_id, logical_id, kind, cacheable, config,
+                     source_pins, engine_versions, built_by_run, status)
+                values (%(id)s, %(logical_id)s, 'feature_group', %(cacheable)s,
+                        cast(%(config)s as jsonb), cast(%(pins)s as jsonb),
+                        cast(%(versions)s as jsonb), %(run_id)s, 'building')
+                on conflict (artifact_id) do update
+                    set status = 'building',
+                        built_at = null,
+                        built_by_run = excluded.built_by_run
+                    where triage.artifacts.status <> 'built'
+                       or %(reclaim)s
+                       or (not triage.artifacts.cacheable
+                           and triage.artifacts.built_by_run
+                               is distinct from excluded.built_by_run)
+                returning artifact_id
+                """,
+            {
+                "id": derivation.id,
+                "logical_id": derivation.logical_id,
+                "cacheable": derivation.cacheable,
+                "config": canonical_json(config),
+                "pins": canonical_json(dict(source_pins or {})),
+                "versions": canonical_json(dict(engine_versions or {})),
+                "run_id": run_id,
+                "reclaim": reclaim_built,
+            },
+        ).fetchone()
+        if row is not None:
+            _notify_run_progress(conn, run_id, "feature_group", "building")
+    return row is not None
+
+
+def mark_failed_if_owner(
+    pool: DictRowPool, artifact_id: str, run_id: str, kind: str | None = None
+) -> bool:
+    """Mark a row 'failed' only if ``run_id`` is building it; return whether it changed.
+
+    Never raises on zero rows: in a failure path, a row that another run has taken over (or
+    already built) must be left alone, and the original error must surface.
+    """
+    with pool.connection() as conn:
+        updated = conn.execute(
+            """
+                update triage.artifacts set status = 'failed'
+                where artifact_id = %(id)s and built_by_run = %(run_id)s
+                  and status = 'building'
+                """,
+            {"id": artifact_id, "run_id": run_id},
+        ).rowcount
+        if updated == 1 and kind is not None:
+            _notify_run_progress(conn, run_id, kind, "failed")
+    return updated == 1
 
 
 def mark_built(
@@ -337,20 +414,17 @@ def gc_candidates(pool: DictRowPool, min_age_days: int = 0) -> list[dict[str, An
 def collect(pool: DictRowPool, artifact_ids: Sequence[str]) -> list[dict[str, Any]]:
     """Output GC: delete in-PG outputs and mark rows 'collected' (ADR-0017).
 
-    Rows, lineage, and pins stay — provenance is never collected, and a
-    collected artifact transparently rebuilds on its next cache miss.
+        Rows, lineage, and pins stay — provenance is never collected, and a
+        collected artifact transparently rebuilds on its next cache miss.
 
-    cohort/labels date-slices are deleted here. File-backed outputs (matrices,
-    models) and adapter-owned feature tables are returned as
-    ``{artifact_id, kind, output_ref}`` for the caller to delete through the
-    storage layer — their rows are still marked 'collected' first, which is
-    safe: a leftover file is overwritten on rebuild, never served stale.
-
-    A feature_group consumed inline as Arrow (``FEATURE_GROUP_OUTPUT_REF``) has
-    neither an in-PG slice nor a file — its columns live in the matrix Parquet —
-    so it is just marked 'collected', never routed for external deletion. A
-    future ``to_tables`` materialization would carry a real table ref (not the
-    sentinel) and would instead need a ``DROP TABLE`` handler here.
+        cohort/labels date-slices are deleted here. File-backed outputs (matrices,
+        models) and adapter-owned feature tables are returned as
+        ``{artifact_id, kind, output_ref}`` for the caller to delete through the
+        storage layer — their rows are still marked 'collected' first, which is
+        safe: a leftover file is overw    A feature slice is file-backed like a matrix and is returned for deletion. A
+        pre-upgrade feature_group row (``FEATURE_GROUP_OUTPUT_REF``) has neither an
+        in-PG slice nor a file, so it is just marked 'collected'.
+    ead need a ``DROP TABLE`` handler here.
     """
     needs_external_deletion: list[dict[str, Any]] = []
     with pool.connection() as conn:
@@ -380,7 +454,7 @@ def collect(pool: DictRowPool, artifact_ids: Sequence[str]) -> list[dict[str, An
                     {"id": artifact_id},
                 )
             elif row["output_ref"] == FEATURE_GROUP_OUTPUT_REF:
-                pass  # virtual: consumed inline as Arrow, nothing to delete
+                pass  # pre-upgrade virtual row: nothing to delete
             else:
                 needs_external_deletion.append(
                     {

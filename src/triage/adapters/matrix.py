@@ -30,7 +30,9 @@ also permit Arrow/Polars "if you keep the leakage boundary intact." We assemble 
 2. Wide configs shard into ``query_groups`` (multiple SQLs that re-join on the keys);
    ``Featurizer.to_arrow`` already re-joins those into one Table, so consuming Arrow avoids
    re-implementing the group merge in SQL.
-3. ``to_arrow(impute=True)`` performs featurizer's *fit-free* pass for the aggregations it
+3. featurizer's *fit-free* pass (:func:`featurizer.imputation.impute_arrow`, the pass
+   ``to_arrow(impute=True)`` applies) runs over the matrix's concatenated feature
+   slices, which hold featurizer's raw output. It performs the pass for the aggregations it
    classifies as count-like (→ 0), leaves measures NULL, and emits ``<feature>__missing``
    0/1 flags. featurizer's count-like classification is **narrower** than the triage
    imputation policy, though — e.g. recency/tenure *time-since* primitives are left NULL — so
@@ -49,17 +51,24 @@ no statistic, so they are applied identically on train and test (leakage-safe).
 
 Lifecycle (mirrors :mod:`triage.adapters.cohort` / :mod:`~.labels`)
 -------------------------------------------------------------------
-Two artifact nodes are registered per matrix build:
+Two kinds of artifact node take part in a matrix build:
 
-* a ``feature_group`` node — identity over the canonical featurizer sub-config + the cohort
-  parent + source pins + ``engine_versions_for('feature_group')`` (which adds featurizer);
-* a ``matrix`` node — identity over ``{temporal_config.canonical(), feature_group canonical,
-  imputation_policy.canonical(), matrix_kind, label_timespan}``, parents ``[feature_group,
-  cohort, labels]`` (+ the train matrix for a test matrix), ``engine_versions_for('matrix')``
-  (triage-pg only). ``matrices.matrix_uuid = as_uuid(matrix artifact_id)`` (ADR-0015).
+* one ``feature_group`` node per ``as_of_date`` — a stored feature slice
+  (:mod:`triage.adapters.feature_slices`). Its identity is the featurizer config, the cohort
+  config without its date list, the date, the source pins and
+  ``engine_versions_for('feature_group')`` (which adds featurizer). It has no input edge.
+  Slices that exist are read; the missing ones are computed in one featurizer call;
+* a ``matrix`` node — identity over ``{temporal_config.canonical(), featurizer config,
+  imputation_policy.canonical(), matrix_kind, label_timespan, as_of_dates, lookback}``,
+  parents ``[slices…, cohort, labels]`` (+ the train matrix for a test matrix),
+  ``engine_versions_for('matrix')`` (triage-pg only).
+  ``matrices.matrix_uuid = as_uuid(matrix artifact_id)`` (ADR-0015).
 
-On each: ``derive`` → ``cache_hit`` (reuse + ``record_use`` on hit) → ``begin_artifact`` →
+The matrix: ``derive`` → reuse when built and its Parquet exists (``record_use`` on hit,
+slices included) → target-history gap check → resolve slices → ``begin_artifact`` →
 assemble → ``mark_built`` → ``record_use``, with ``mark_failed`` + re-raise on any error.
+The written rows are sorted by ``(as_of_date, entity_id)``, so the bytes do not depend on
+which slices were reused.
 """
 
 from __future__ import annotations
@@ -83,11 +92,17 @@ from triage.adapters.target_history import (
     is_reserved_history_column,
     pivot_series_to_history_columns,
 )
+from triage.adapters.feature_slices import (
+    FEATURE_GROUP_KIND,
+    SliceSet,
+    featurizer_identity,
+    resolve_slices,
+    reusable_output,
+    slice_derivation,
+)
 from triage.adapters.temporal import TemporalConfig
 from triage.artifacts import (
-    FEATURE_GROUP_OUTPUT_REF,
     begin_artifact,
-    cache_hit,
     get_artifact,
     mark_built,
     mark_failed,
@@ -109,7 +124,6 @@ __all__ = [
 ]
 
 MATRIX_KIND = "matrix"
-FEATURE_GROUP_KIND = "feature_group"
 
 
 def _missing_suffix() -> str:
@@ -156,7 +170,8 @@ class MatrixResult:
     """What :func:`build_matrix` returns: the matrix node plus its companion ids."""
 
     matrix_artifact_id: str
-    feature_group_artifact_id: str
+    # one feature slice per as_of_date of the matrix, in date order
+    feature_slice_artifact_ids: tuple[str, ...]
     storage_uri: str
     num_entities: int
     num_features: int
@@ -268,19 +283,44 @@ def feature_labels(featurizer_config: Mapping[str, Any]) -> dict[str, str]:
         Path(config_path).unlink(missing_ok=True)
 
 
+def _target_id_column(featurizer_config: Mapping[str, Any]) -> str:
+    """The target entity's id column, from the config alone (no database).
+
+    featurizer's planner runs in ``Featurizer.__init__``, so the target is known without a
+    connection. The feature-slice path needs it when every slice hits and featurizer never
+    runs.
+    """
+    from featurizer import Featurizer
+
+    with tempfile.NamedTemporaryFile(
+        "w", suffix=".yaml", delete=False, encoding="utf-8"
+    ) as handle:
+        handle.write(_featurizer_config_yaml(featurizer_config))
+        config_path = handle.name
+    try:
+        featurizer = Featurizer(config_path, validate=True)
+    finally:
+        Path(config_path).unlink(missing_ok=True)
+    assert featurizer.target.id is not None  # validate=True guarantees a target id
+    return featurizer.target.id.name
+
+
 def _run_featurizer(
     db_engine: DictRowPool,
     featurizer_config: Mapping[str, Any],
     as_of_dates: Sequence[date],
     cohort_artifact_id: str,
+    *,
+    impute: bool = True,
 ):
     """Run featurizer over the split's cohort pairs; return (pyarrow.Table, target_id_col).
 
     Materializes ``as_of_dates`` as the cohort's ``(as_of_date, entity)`` pairs on this
-    build's dates and runs ``Featurizer.to_arrow(impute=True)`` on the *same* psycopg
-    connection (the table is connection-visible), so the fit-free pass (zero-fill
-    count-likes, NULL-preserve measures, ``__missing`` flags) is applied by featurizer and
-    the keys ``(as_of_date, <target id>)`` are left untouched.
+    build's dates and runs ``Featurizer.to_arrow(impute=impute)`` on the *same* psycopg
+    connection (the table is connection-visible). With ``impute=True`` featurizer applies
+    its fit-free pass (zero-fill count-likes, NULL-preserve measures, ``__missing`` flags);
+    the feature-slice path passes ``False`` and runs that pass later, over the matrix's
+    concatenated slices. The keys ``(as_of_date, <target id>)`` are left untouched.
     """
     from featurizer import Featurizer
 
@@ -304,7 +344,7 @@ def _run_featurizer(
             with conn.cursor() as cur:
                 _materialize_as_of_dates_psycopg(cur, as_of_dates, cohort_artifact_id)
             conn.commit()
-            table = featurizer.to_arrow(connection=conn, impute=True)
+            table = featurizer.to_arrow(connection=conn, impute=impute)
             if not hasattr(table, "column_names"):  # an OrderedDict of column groups
                 table = _merge_arrow_groups(table, target_id_col)
         table = _drop_carried_keys(table, featurizer)
@@ -895,18 +935,20 @@ def build_matrix(
 
     cohort_deriv = _reconstruct_derivation(db_engine, cohort_artifact_id, "cohort")
     labels_deriv = _reconstruct_derivation(db_engine, labels_artifact_id, "labels")
+    cohort_row = get_artifact(db_engine, cohort_artifact_id)
+    assert cohort_row is not None  # _reconstruct_derivation raised otherwise
+    cohort_config = dict(cohort_row["config"] or {})
 
-    # ---- feature_group node: canonical featurizer config + cohort parent + featurizer ver.
-    fg_config = {"featurizer": _canonical_featurizer(featurizer_config)}
-    fg_derivation = derive(
-        kind=FEATURE_GROUP_KIND,
-        config=fg_config,
-        parents=[cohort_deriv],
-        source_pins=source_pins,
-        engine_versions=engine_versions_for(FEATURE_GROUP_KIND),
-    )
+    # ---- feature slices: one per as_of_date, grid-independent (see feature_slices). They
+    # are derived once here and passed to resolve_slices, so the matrix's parent ids and the
+    # slices it reads cannot disagree.
+    slice_derivs = {
+        d: slice_derivation(featurizer_config, cohort_config, d, source_pins)
+        for d in sorted(set(as_of_dates))
+    }
+    slice_ids = tuple(deriv.id for deriv in slice_derivs.values())
 
-    # ---- matrix node: temporal + feature-group + imputation policy + kind + timespan
+    # ---- matrix node: temporal + featurizer config + imputation policy + kind + timespan
     # + this matrix's own as_of_dates + lookback. The split's as_of_dates and lookback
     # determine the matrix's rows (each split inner-joins its OWN dates against the shared
     # cohort/labels), so two splits sharing one global temporal_config still produce
@@ -914,9 +956,10 @@ def build_matrix(
     # matrix would cache-hit an earlier split's content (a different row set). Note this
     # is the matrix's *own* date slice entering its *own* identity — unlike the cohort and
     # labels, which deliberately span ALL split dates and never fold per-split dates in.
+    # The "feature_group" key stays: lineage rebuilds the featurizer config from it.
     matrix_config: dict[str, Any] = {
         "temporal_config": temporal_config.canonical(),
-        "feature_group": fg_config["featurizer"],
+        "feature_group": featurizer_identity(featurizer_config),
         "imputation_policy": imputation_policy.canonical(),
         "matrix_kind": matrix_kind,
         "label_timespan": label_timespan,
@@ -931,7 +974,7 @@ def build_matrix(
     # only when set: a matrix built without it hashes exactly as it did before the key existed.
     if missing_label_fill is not None:
         matrix_config["missing_label_fill"] = missing_label_fill
-    matrix_parent_derivs = [fg_derivation, cohort_deriv, labels_deriv]
+    matrix_parent_derivs = [*slice_derivs.values(), cohort_deriv, labels_deriv]
     if train_matrix_artifact_id is not None:
         matrix_parent_derivs.append(
             _reconstruct_derivation(db_engine, train_matrix_artifact_id, "train matrix")
@@ -944,53 +987,68 @@ def build_matrix(
         engine_versions=engine_versions_for(MATRIX_KIND),
     )
 
-    # ---- cache: an already-built matrix is reused wholesale (its feature group too).
-    # status='built' alone is NOT proof of presence (ADR-0017: outputs are deletable —
-    # GC, or an OS tmp purge, observed live): verify the Parquet exists, else rebuild.
-    hit = cache_hit(db_engine, matrix_derivation, policy=policy)
-    if hit is not None:
-        existing = _existing_matrix_row(db_engine, matrix_derivation.id)
-        if existing is not None and storage.exists(existing["storage_uri"]):
-            # The strict gap check depends on this run's grid, not on the Parquet, so a reused
-            # matrix is checked again with its stored gap counts.
-            check_history_gaps(
-                target_history, (existing["metadata"] or {}).get(_HISTORY_GAPS_KEY)
-            )
-            logger.info(
-                f"Matrix {matrix_derivation.id[:12]}… ({matrix_kind}) already built — reusing"
-            )
-            record_use(db_engine, run_id, [fg_derivation.id, matrix_derivation.id])
-            return MatrixResult(
-                matrix_artifact_id=matrix_derivation.id,
-                feature_group_artifact_id=fg_derivation.id,
-                storage_uri=existing["storage_uri"],
-                num_entities=existing["num_entities"],
-                num_features=existing["num_features"],
-                feature_names=list(existing["feature_names"] or []),
-                fit_based_stats=(existing["metadata"] or {}).get(_FIT_STATS_KEY, {}),
-                cat_encodings=(existing["metadata"] or {}).get(_CAT_ENC_KEY, {}),
-                history_gaps=(existing["metadata"] or {}).get(_HISTORY_GAPS_KEY, {}),
-                cache_hit=True,
-            )
-        logger.warning(
-            f"Matrix {matrix_derivation.id[:12]}… is marked built but its Parquet is"
-            f" missing ({(existing or {}).get('storage_uri', '?')}) — rebuilding under"
-            " the same identity"
+    # ---- cache: an already-built matrix whose Parquet exists is reused wholesale.
+    hit = reusable_output(
+        db_engine,
+        matrix_derivation,
+        storage,
+        run_id=run_id,
+        policy=policy,
+        uri_of=lambda row: (
+            _existing_matrix_row(db_engine, row["artifact_id"]) or {}
+        ).get("storage_uri"),
+        what="Matrix",
+    )
+    existing = (
+        _existing_matrix_row(db_engine, matrix_derivation.id)
+        if hit is not None
+        else None
+    )
+    if existing is not None:
+        # The strict gap check depends on this run's grid, not on the Parquet, so a reused
+        # matrix is checked again with its stored gap counts.
+        check_history_gaps(
+            target_history, (existing["metadata"] or {}).get(_HISTORY_GAPS_KEY)
+        )
+        logger.info(
+            f"Matrix {matrix_derivation.id[:12]}… ({matrix_kind}) already built — reusing"
+        )
+        # A live matrix keeps its slices reachable, even when their files were collected.
+        record_use(db_engine, run_id, [*slice_ids, matrix_derivation.id])
+        return MatrixResult(
+            matrix_artifact_id=matrix_derivation.id,
+            feature_slice_artifact_ids=slice_ids,
+            storage_uri=existing["storage_uri"],
+            num_entities=existing["num_entities"],
+            num_features=existing["num_features"],
+            feature_names=list(existing["feature_names"] or []),
+            fit_based_stats=(existing["metadata"] or {}).get(_FIT_STATS_KEY, {}),
+            cat_encodings=(existing["metadata"] or {}).get(_CAT_ENC_KEY, {}),
+            history_gaps=(existing["metadata"] or {}).get(_HISTORY_GAPS_KEY, {}),
+            cache_hit=True,
         )
 
-    # ---- feature group artifact (built first; the matrix lists it as a parent).
-    fg_built = cache_hit(db_engine, fg_derivation, policy=policy) is not None
-    if not fg_built:
-        begin_artifact(
-            db_engine,
-            fg_derivation,
-            kind=FEATURE_GROUP_KIND,
-            config=fg_config,
-            source_pins=source_pins,
-            engine_versions=engine_versions_for(FEATURE_GROUP_KIND),
-            run_id=run_id,
-            parents=[cohort_artifact_id],
-        )
+    # The target-history gap check runs first, so a config with gaps fails before featurizer.
+    history_pivot = _target_history_pivot(
+        db_engine, target_history, as_of_dates, cohort_artifact_id
+    )
+    # Slices are read or built before the matrix row exists: a parent row must exist before
+    # the matrix lists it. A slice failure marks only the slice rows this run owned 'failed'.
+    slice_set = resolve_slices(
+        db_engine,
+        run_id,
+        slice_derivs,
+        featurizer_config=featurizer_config,
+        cohort_config=cohort_config,
+        cohort_artifact_id=cohort_artifact_id,
+        source_pins=source_pins,
+        storage=storage,
+        storage_root=storage_root,
+        # looked up at call time, so a test that wraps _run_featurizer sees every call
+        run_featurizer=lambda *args, **kwargs: _run_featurizer(*args, **kwargs),
+        target_id_of=_target_id_column,
+        policy=policy,
+    )
 
     begin_artifact(
         db_engine,
@@ -1001,7 +1059,7 @@ def build_matrix(
         engine_versions=engine_versions_for(MATRIX_KIND),
         run_id=run_id,
         parents=[
-            fg_derivation.id,
+            *slice_ids,
             cohort_artifact_id,
             labels_artifact_id,
             *([train_matrix_artifact_id] if train_matrix_artifact_id else []),
@@ -1012,6 +1070,7 @@ def build_matrix(
         result = _assemble(
             db_engine=db_engine,
             featurizer_config=featurizer_config,
+            slice_set=slice_set,
             cohort_artifact_id=cohort_artifact_id,
             labels_artifact_id=labels_artifact_id,
             imputation_policy=imputation_policy,
@@ -1023,16 +1082,9 @@ def build_matrix(
             storage=storage,
             storage_root=storage_root,
             target_history=target_history,
+            history_pivot=history_pivot,
             missing_label_fill=missing_label_fill,
         )
-        if not fg_built:
-            mark_built(
-                db_engine,
-                fg_derivation.id,
-                output_ref="featurizer:feature_group",
-                kind=FEATURE_GROUP_KIND,
-                run_id=run_id,
-            )
         _insert_matrix_row(
             db_engine,
             matrix_artifact_id=matrix_derivation.id,
@@ -1051,20 +1103,16 @@ def build_matrix(
         )
     except Exception:
         mark_failed(db_engine, matrix_derivation.id, kind=MATRIX_KIND, run_id=run_id)
-        if not fg_built:
-            mark_failed(
-                db_engine, fg_derivation.id, kind=FEATURE_GROUP_KIND, run_id=run_id
-            )
         raise
 
-    record_use(db_engine, run_id, [fg_derivation.id, matrix_derivation.id])
+    record_use(db_engine, run_id, [*slice_ids, matrix_derivation.id])
     logger.info(
         f"Built {matrix_kind} matrix {matrix_derivation.id[:12]}… —"
         + f" {result.num_entities} rows × {result.num_features} features -> {result.storage_uri}"
     )
     return MatrixResult(
         matrix_artifact_id=matrix_derivation.id,
-        feature_group_artifact_id=fg_derivation.id,
+        feature_slice_artifact_ids=slice_ids,
         storage_uri=result.storage_uri,
         num_entities=result.num_entities,
         num_features=result.num_features,
@@ -1076,15 +1124,46 @@ def build_matrix(
     )
 
 
-def _canonical_featurizer(featurizer_config: Mapping[str, Any]) -> dict[str, Any]:
-    """The featurizer config slice that enters identity, with the boundary normalized.
+def _target_history_pivot(
+    db_engine: DictRowPool,
+    target_history: TargetHistory,
+    as_of_dates: Sequence[date],
+    cohort_artifact_id: str,
+):
+    """Place and gap-check the raw target-history series, before any feature is computed.
 
-    The boundary is forced to ``exclusive`` (same as the rendered config) so the hash is
-    stable regardless of whether the caller supplied it.
+    A config whose history has gaps then fails before featurizer runs and long before any
+    model is fitted. The series is restricted to the cohort's pairs, like the features: an
+    entity outside the cohort never reaches the matrix, so its gaps must not fail the build
+    (#108). ``None`` without a ``history_query``.
     """
-    cfg = dict(featurizer_config)
-    cfg["as_of_boundary"] = "exclusive"
-    return cfg
+    if not target_history.history_query:
+        return None
+    if not target_history.history_period:
+        raise ValueError(
+            "a history_query needs history_period (for example '1 month') to place the"
+            + " series on the calendar"
+        )
+    series = build_target_history_series(
+        db_engine,
+        target_history.history_query,
+        as_of_dates,
+        cohort_artifact_id=cohort_artifact_id,
+    )
+    history_pivot = pivot_series_to_history_columns(
+        series,
+        target_history.series_width,
+        target_history.history_period,
+        target_history.fill_missing_periods,
+    )
+    check_history_gaps(target_history, history_pivot.summary())
+    if history_pivot.n_series_with_gaps:
+        logger.warning(
+            f"{history_pivot.n_series_with_gaps} of {history_pivot.n_series} target-history"
+            + " series have missing periods; fill_missing_periods ="
+            + f" {target_history.fill_missing_periods!r}"
+        )
+    return history_pivot
 
 
 def _attach_reserved(design, reserved):
@@ -1116,6 +1195,7 @@ def _attach_reserved(design, reserved):
 def _assemble(
     db_engine: DictRowPool,
     featurizer_config: Mapping[str, Any],
+    slice_set: SliceSet,
     cohort_artifact_id: str,
     labels_artifact_id: str,
     imputation_policy: ImputationPolicy,
@@ -1127,44 +1207,19 @@ def _assemble(
     storage: StorageAdapter,
     storage_root: str,
     target_history: TargetHistory = NO_TARGET_HISTORY,
+    history_pivot=None,
     missing_label_fill: int | None = None,
 ) -> MatrixResult:
-    """The assembly itself: features ⋈ cohort ⋈ labels, impute, write Parquet."""
+    """The assembly itself: slices → fit-free pass ⋈ cohort ⋈ labels, impute, write Parquet."""
     import polars as pl
+    from featurizer.imputation import impute_arrow
 
-    # The raw target-history series is placed and gap-checked FIRST, so a config whose
-    # history has gaps fails before featurizer runs and long before any model is fitted.
-    # It is restricted to the cohort's pairs, like featurizer below: an entity outside the
-    # cohort never reaches the matrix, so its gaps must not fail the build (#108).
-    history_pivot = None
-    if target_history.history_query:
-        if not target_history.history_period:
-            raise ValueError(
-                "a history_query needs history_period (for example '1 month') to place the"
-                + " series on the calendar"
-            )
-        series = build_target_history_series(
-            db_engine,
-            target_history.history_query,
-            as_of_dates,
-            cohort_artifact_id=cohort_artifact_id,
-        )
-        history_pivot = pivot_series_to_history_columns(
-            series,
-            target_history.series_width,
-            target_history.history_period,
-            target_history.fill_missing_periods,
-        )
-        check_history_gaps(target_history, history_pivot.summary())
-        if history_pivot.n_series_with_gaps:
-            logger.warning(
-                f"{history_pivot.n_series_with_gaps} of {history_pivot.n_series} target-history"
-                + " series have missing periods; fill_missing_periods ="
-                + f" {target_history.fill_missing_periods!r}"
-            )
-
-    feature_table, target_id_col = _run_featurizer(
-        db_engine, featurizer_config, as_of_dates, cohort_artifact_id
+    # featurizer's own fit-free pass over the matrix's concatenated raw slices: the same
+    # call to_arrow(impute=True) makes, over the same rows, so the __missing indicators
+    # depend on this matrix's rows only.
+    target_id_col = slice_set.target_id_col
+    feature_table = impute_arrow(
+        slice_set.table, key_columns=(_AS_OF_COL, target_id_col)
     )
     features = pl.from_arrow(feature_table)
     assert isinstance(features, pl.DataFrame)  # from_arrow(Table) is a frame
@@ -1271,12 +1326,16 @@ def _assemble(
     if history_pivot is not None:
         design = _attach_reserved(design, history_pivot.frame)
 
+    # Row order must not depend on which slices hit: an order-sensitive estimator (bootstrap
+    # sampling) would otherwise train different models under one matrix identity.
+    design = design.sort([_AS_OF_COL, "entity_id"])
+
     storage_uri = storage.join(storage_root, f"{as_uuid(matrix_artifact_id)}.parquet")
     write_parquet(storage, storage_uri, design)
 
     return MatrixResult(
         matrix_artifact_id=matrix_artifact_id,
-        feature_group_artifact_id="",  # filled by the caller
+        feature_slice_artifact_ids=slice_set.ids,
         storage_uri=storage_uri,
         num_entities=design.height,
         num_features=len(feature_columns),

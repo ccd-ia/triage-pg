@@ -70,12 +70,12 @@ def family_of(name: str, labels: Optional[Mapping[str, str]] = None) -> str:
 def feature_labels(experiment_config: Mapping[str, Any]) -> dict[str, str]:
     """Physical column → full label, from an Experiment's ``feature_config`` (no database)."""
     from triage.adapters.matrix import feature_labels as labels_of
-    from triage.adapters.run import _featurizer_only
+    from triage.adapters.feature_slices import featurizer_only
 
     feature_config = experiment_config.get("feature_config")
     if not feature_config:
         return {}
-    return labels_of(_featurizer_only(feature_config))
+    return labels_of(featurizer_only(feature_config))
 
 
 def _experiment_labels(pool: DictRowPool, model_id: int) -> dict[str, str]:

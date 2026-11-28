@@ -242,18 +242,19 @@ def _plan_features(
 ) -> tuple[list[str], Mapping[str, str]]:
     """The feature columns the run will build, plus the physical→label map, with no DB."""
     from triage.adapters.matrix import feature_labels
-    from triage.adapters.run import _featurizer_only
+    from triage.adapters.feature_slices import featurizer_only
 
-    labels = feature_labels(_featurizer_only(feature_config))
+    labels = feature_labels(featurizer_only(feature_config))
     return list(labels), labels
 
 
 def _plan_subsets(feature_config: Mapping[str, Any], columns: Sequence[str]):
     """The run fan-out, through the run's own subset builder (never a reimplementation)."""
-    from triage.adapters.run import _feature_subsets, _featurizer_only
+    from triage.adapters.feature_slices import featurizer_only
+    from triage.adapters.run import _feature_subsets
 
     return _feature_subsets(
-        feature_config, columns, featurizer_config=_featurizer_only(feature_config)
+        feature_config, columns, featurizer_config=featurizer_only(feature_config)
     )
 
 

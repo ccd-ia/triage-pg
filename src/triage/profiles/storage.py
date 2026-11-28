@@ -24,6 +24,7 @@ from urllib.parse import urlparse, urlunparse
 
 if TYPE_CHECKING:
     import polars as pl
+    import pyarrow as pa
 
 from triage.logging import get_logger
 
@@ -213,3 +214,24 @@ def read_parquet(storage, uri: str) -> "pl.DataFrame":
         frame, pl.DataFrame
     )  # from_arrow(Table) is a frame, never a Series
     return frame
+
+
+def write_arrow(storage, uri: str, table: "pa.Table") -> None:
+    """Write a pyarrow Table to ``uri`` as Parquet through ``storage``, with no Polars hop.
+
+    Feature slices use this pair. A Polars round-trip changes Arrow types (``string`` becomes
+    ``large_string``), so a slice read back through Polars would not concatenate with a slice
+    computed in the same build.
+    """
+    import pyarrow.parquet as pq
+
+    with storage.open_output(uri) as handle:
+        pq.write_table(table, handle)
+
+
+def read_arrow(storage, uri: str) -> "pa.Table":
+    """Read a Parquet ``uri`` into a pyarrow Table through ``storage``, with no Polars hop."""
+    import pyarrow.parquet as pq
+
+    with storage.open_input(uri) as handle:
+        return pq.read_table(handle)

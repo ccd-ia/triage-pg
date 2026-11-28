@@ -13,7 +13,7 @@ import yaml
 
 from triage.adapters.feature_groups import partition_features
 from triage.adapters.matrix import feature_labels
-from triage.adapters.run import _featurizer_only
+from triage.adapters.feature_slices import featurizer_only
 
 _DIRTYDUCK = (
     Path(__file__).resolve().parents[3] / "example" / "dirtyduck" / "experiment.yaml"
@@ -52,7 +52,7 @@ _LONG_CONFIG = {
 @pytest.fixture(scope="module")
 def dirtyduck_labels():
     config = yaml.safe_load(_DIRTYDUCK.read_text(encoding="utf-8"))
-    return feature_labels(_featurizer_only(config["feature_config"]))
+    return feature_labels(featurizer_only(config["feature_config"]))
 
 
 @pytest.fixture(scope="module")
