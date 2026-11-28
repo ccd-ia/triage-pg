@@ -85,6 +85,7 @@ from triage.adapters.target_history import (
     TargetHistory,
     resolve_target_history,
     target_history_config_errors,
+    validate_history_query,
 )
 from triage.adapters.temporal import TemporalConfig
 from triage.artifacts import _notify_run_progress, record_use
@@ -1175,6 +1176,11 @@ def run_experiment(
     # while doing nothing, and a bad label fill would only surface at matrix assembly (#21).
     validate_cohort_config(cohort_config)
     validate_label_config(label_config, problem_type)
+    # resolve_target_history checks the history_query again, but only after the cohort and
+    # the labels are built (#110).
+    history_query = experiment_config.get("history_query")
+    if history_query:
+        validate_history_query(history_query)
     declared_sources = experiment_config.get("sources", [])
     _require_survival_extra(problem_type)
     metric_config = _resolve_metric_config(

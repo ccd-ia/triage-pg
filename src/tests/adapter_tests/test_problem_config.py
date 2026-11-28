@@ -136,6 +136,51 @@ def test_the_validators_raise_with_every_message():
     validate_label_config({**LABEL, MISSING_LABELS_KEY: True}, "classification")
 
 
+@pytest.mark.parametrize(
+    ("block", "errors_of", "path"),
+    [
+        (
+            {**COHORT, "query": COHORT["query"] + "\n; delete from e"},
+            cohort_config_errors,
+            "cohort_config.query",
+        ),
+        (
+            {**COHORT, "forward_query": COHORT["query"] + "\n; delete from e"},
+            cohort_config_errors,
+            "cohort_config.forward_query",
+        ),
+        (
+            {**LABEL, "query": LABEL["query"] + "\n; delete from ev"},
+            lambda b: label_config_errors(b, "classification"),
+            "label_config.query",
+        ),
+    ],
+)
+def test_a_statement_separator_is_refused_when_the_config_is_checked(
+    block, errors_of, path
+):
+    """#110: the builders refuse it too, but the label builder runs after the cohort is
+    built; the config check runs before anything is."""
+    errors = errors_of(block)
+
+    assert _paths(errors) == {path}
+    (message,) = [m for _, m in errors]
+    assert f"{path} must be a single SELECT with no ';'" in message
+    assert "line 2 " in message
+
+
+def test_a_semicolon_in_a_comment_passes_the_config_check():
+    note = "-- one row per entity; no duplicates\n"
+    assert cohort_config_errors({**COHORT, "query": note + COHORT["query"]}) == []
+    assert (
+        cohort_config_errors({**COHORT, "forward_query": note + COHORT["query"]}) == []
+    )
+    assert (
+        label_config_errors({**LABEL, "query": note + LABEL["query"]}, "classification")
+        == []
+    )
+
+
 @pytest.mark.parametrize(("value", "fill"), [(None, None), (False, 0), (True, 1)])
 def test_missing_label_fill(value, fill):
     config = dict(LABEL) if value is None else {**LABEL, MISSING_LABELS_KEY: value}

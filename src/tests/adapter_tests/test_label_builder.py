@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from triage.adapters.cohort import build_cohort
-from triage.adapters.labels import build_labels
+from triage.adapters.labels import _validate_template, build_labels
 
 AS_OF_DATES = [date(2014, 1, 1), date(2014, 7, 1)]
 LABEL_TIMESPANS = ["6 months"]
@@ -310,3 +310,88 @@ def test_build_labels_missing_cohort_fails_loudly(db_pool_greenfield):
             config={},
             source_pins={"outcomes_src": "v1"},
         )
+
+
+# #110: the template is wrapped as a subquery, so a ';' that ends a statement is refused. A
+# ';' inside a comment or a string literal ends nothing and must not be.
+COMMENTED_LABEL_QUERY = (
+    "-- the outcome in the window; a missing row is unlabeled\n"
+    "select entity_id, outcome from outcomes_src\n"
+    "where knowledge_date >= date {as_of_date} /* from the date; inclusive */\n"
+    "  and knowledge_date < date {as_of_date} + {label_timespan}\n"
+    "  and 'a;b' <> ''\n"
+)
+
+
+def test_a_semicolon_in_a_comment_or_a_literal_still_builds(db_pool_greenfield):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_outcomes(engine)
+    cohort_hash = _build_cohort(engine, run_id)
+
+    label_hash = build_labels(
+        engine,
+        run_id,
+        cohort_artifact_id=cohort_hash,
+        label_query_template=COMMENTED_LABEL_QUERY,
+        as_of_dates=AS_OF_DATES,
+        label_timespans=LABEL_TIMESPANS,
+        problem_type="classification",
+        config={"query": COMMENTED_LABEL_QUERY},
+        source_pins={"outcomes_src": "v1"},
+    )
+
+    with engine.connection() as conn:
+        rows = conn.execute(
+            "select entity_id, as_of_date, outcome from triage.labels"
+            " where label_hash = %(h)s order by as_of_date, entity_id",
+            {"h": label_hash},
+        ).fetchall()
+    assert [(r["entity_id"], r["as_of_date"], r["outcome"]) for r in rows] == [
+        (1, date(2014, 1, 1), 1.0),
+        (2, date(2014, 1, 1), 0.0),
+        (1, date(2014, 7, 1), 0.0),
+        (3, date(2014, 7, 1), 1.0),
+    ]
+
+
+_WINDOW = "where d >= {as_of_date} and d < {as_of_date} + {label_timespan}"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        f"select entity_id, outcome from ev -- no event; outcome 0\n{_WINDOW}",
+        f"select entity_id, outcome from ev /* a; b */ {_WINDOW}",
+        f"select entity_id, outcome from ev {_WINDOW} and k <> 'it''s; fine'",
+        f'select entity_id, "a;b" as outcome from ev {_WINDOW}',
+        f"select entity_id, outcome from ev {_WINDOW} and k <> $tag$a;b$tag$",
+    ],
+    ids=["line-comment", "block-comment", "literal", "quoted-identifier", "dollar"],
+)
+def test_the_template_check_accepts_a_semicolon_that_ends_no_statement(template):
+    _validate_template(template)
+
+
+@pytest.mark.parametrize(
+    ("template", "line"),
+    [
+        (f"select entity_id, outcome\nfrom ev\n{_WINDOW}; delete from ev", 3),
+        (f"select entity_id, outcome from ev {_WINDOW};\n", 1),
+    ],
+    ids=["separator", "trailing"],
+)
+def test_the_template_check_refuses_a_statement_separator_naming_its_line(
+    template, line
+):
+    with pytest.raises(
+        ValueError,
+        match=rf"label_query_template must be a single SELECT with no ';'.* line {line} ",
+    ):
+        _validate_template(template)
+
+
+def test_the_template_check_refuses_a_template_that_ends_in_a_line_comment():
+    """The wrapper's closing ``) sub`` would land inside the comment."""
+    with pytest.raises(ValueError, match=r"ends inside a '--' comment on line 2"):
+        _validate_template(f"select entity_id, outcome from ev\n{_WINDOW} -- window")
