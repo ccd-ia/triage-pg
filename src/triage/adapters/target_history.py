@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, LiteralString, cast
 
+from psycopg import sql
+
 from triage.logging import get_logger
 from triage.util.db import DictRowPool
 
@@ -326,6 +328,8 @@ def build_target_history_series(
     db_engine: DictRowPool,
     history_query_template: str,
     as_of_dates: Sequence[date],
+    *,
+    cohort_artifact_id: str | None = None,
 ):
     """Point-in-time-correct raw periodic sidecar from the optional ``history_query``.
 
@@ -335,6 +339,12 @@ def build_target_history_series(
     history AS OF that date. The query is responsible for its own knowledge-date discipline —
     ``where knowledge_date < {as_of_date}`` — which is the raw-series leakage boundary
     (ADR-0030); nothing knowable only at/after ``as_of_date`` may be selected.
+
+    With ``cohort_artifact_id``, each date keeps only the entities in that cohort at that
+    as_of_date (``triage.cohorts``), in SQL, the way featurizer is restricted to the cohort's
+    pairs. The query may then cover a wider population than the cohort: the gap counts, the
+    fetch and the pivot see cohort entities only (#108). Without it every returned row is
+    kept (``triage check history``, which has no cohort artifact).
 
     Returns:
         A long Polars DataFrame ``entity_id, as_of_date, period, value`` sorted by
@@ -354,13 +364,8 @@ def build_target_history_series(
     with db_engine.connection() as conn:
         for as_of_date in as_of_dates:
             rendered = history_query_template.format(as_of_date=f"'{as_of_date}'")
-            # Literal '%' in the user's SQL must be doubled — psycopg3 reads '%' as a marker
-            # (mirrors triage.adapters.labels). No bind params remain after rendering.
-            sql = cast(
-                LiteralString,
-                f"select entity_id, period, value from ({rendered.replace('%', '%%')}) sub",
-            )
-            for r in conn.execute(sql).fetchall():
+            query = _history_select(rendered, as_of_date, cohort_artifact_id)
+            for r in conn.execute(query).fetchall():
                 collected.append(
                     {
                         "entity_id": r["entity_id"],
@@ -380,6 +385,34 @@ def build_target_history_series(
         len(as_of_dates),
     )
     return frame
+
+
+def _history_select(
+    rendered: str, as_of_date: date, cohort_artifact_id: str | None
+) -> sql.Composed:
+    """The rendered ``history_query`` wrapped as a subquery, restricted to the cohort if given.
+
+    The cohort hash and the date are composed in as quoted literals, not bind parameters, so
+    psycopg sends the statement as written: a ``%`` in the user's SQL (a modulo, a LIKE
+    pattern) needs no escaping. Escaping it with no parameters bound sent ``%%`` to the
+    server, which broke every ``history_query`` that held one.
+    """
+    # cast: the history query is operator-supplied template SQL — dynamic by design, so
+    # psycopg's LiteralString guard cannot apply to it.
+    user_sql = sql.SQL(cast(LiteralString, rendered))
+    restriction: sql.Composable = sql.SQL("")
+    if cohort_artifact_id is not None:
+        restriction = sql.SQL(
+            " where exists (select 1 from triage.cohorts c"
+            + " where c.cohort_hash = {cohort_hash} and c.as_of_date = {as_of_date}"
+            + " and c.entity_id = sub.entity_id)"
+        ).format(
+            cohort_hash=sql.Literal(cohort_artifact_id),
+            as_of_date=sql.Literal(as_of_date),
+        )
+    return sql.SQL(
+        "select sub.entity_id, sub.period, sub.value from ({user_sql}) sub{restriction}"
+    ).format(user_sql=user_sql, restriction=restriction)
 
 
 # ----------------------------------------------------------------------- config validation

@@ -271,7 +271,9 @@ A config with a `history_query` feeds the seasonal, Holt–Winters and Croston
 baselines a series placed by calendar offset, one slot per `history_period`.
 `triage check history` renders that query at the given dates, places each row
 on the same grid the matrix build uses, and counts what would stop the run.
-It builds nothing and writes nothing.
+It builds nothing and writes nothing. It has no cohort, so it counts every
+entity the query returns; the matrix build counts only the entities in the
+cohort at each as_of_date, so its counts can be lower.
 
 ```console
 $ triage check history example/dirtyduck/experiment-regression.yaml

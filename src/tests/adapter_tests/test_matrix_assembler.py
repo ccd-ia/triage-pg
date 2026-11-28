@@ -1103,3 +1103,68 @@ def test_history_gaps_fail_the_build_unless_filled(db_pool_greenfield, tmp_path)
     assert lenient.history_gaps["n_series_with_gaps"] == 1
     with pytest.raises(HistoryGapsError):
         build(None)
+
+
+# A monthly history over a wider population than the cohort (customers 1-3).
+WIDE_HISTORY = (
+    "select entity_id, period, value from monthly_history where period < {as_of_date}"
+)
+
+
+def test_history_gaps_outside_the_cohort_do_not_fail_the_build(
+    db_pool_greenfield, tmp_path
+):
+    """#108: a history_query may return entities the cohort does not hold. Entity 99 has a
+    gap (2014-04, 2014-05) and no cohort row; entity 1 has a complete series. In strict mode
+    (no fill, a complete-calendar baseline in the grid) the build must not stop on entity
+    99, and the stored gap counts cover the cohort's series only."""
+    from triage.adapters.target_history import TargetHistory
+
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_source(engine)
+    with engine.connection() as conn:
+        conn.execute(
+            "create table monthly_history"
+            " (entity_id bigint, period date, value double precision)"
+        )
+        conn.execute(
+            "insert into monthly_history (entity_id, period, value) values"
+            " (1, date '2014-04-01', 1.0), (1, date '2014-05-01', 2.0),"
+            " (1, date '2014-06-01', 3.0),"
+            " (99, date '2014-03-01', 5.0), (99, date '2014-06-01', 6.0)"
+        )
+    cohort, labels = _build_cohort_and_labels(engine, run_id, [TRAIN_AS_OF, TEST_AS_OF])
+
+    result = build_matrix(
+        engine,
+        run_id,
+        featurizer_config=_featurizer_config(),
+        cohort_artifact_id=cohort,
+        labels_artifact_id=labels,
+        temporal_config=_temporal_config(),
+        imputation_policy=ImputationPolicy.model_validate({"all": {"type": "zero"}}),
+        matrix_kind="train",
+        as_of_dates=[TEST_AS_OF],
+        label_timespan=LABEL_TIMESPAN,
+        storage=LocalStorage(),
+        storage_root=str(tmp_path / "matrices"),
+        source_pins={"customers": "v1", "orders": "v1", "label_src": "v1"},
+        target_history=TargetHistory(
+            history_query=WIDE_HISTORY,
+            series_width=8,
+            history_period="1 month",
+            fill_missing_periods=None,
+            complete_calendar_baselines=(SEASONAL,),
+        ),
+    )
+
+    assert result.history_gaps == {
+        "n_series": 1,
+        "n_series_with_gaps": 0,
+        "example": None,
+    }
+    frame = pl.read_parquet(result.storage_uri)
+    assert sorted(frame.get_column("entity_id").to_list()) == [1, 2, 3]
+    row = frame.filter(pl.col("entity_id") == 1).to_dicts()[0]
+    assert [row["_hist_5"], row["_hist_6"], row["_hist_7"]] == [1.0, 2.0, 3.0]
