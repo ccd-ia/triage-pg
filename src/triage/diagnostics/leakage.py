@@ -75,7 +75,8 @@ from triage.adapters.matrix import (
     _missing_suffix,
 )
 from triage.adapters.problem_config import cohort_config_errors, label_config_errors
-from triage.adapters.run import _as_dates, _featurizer_only, _generate_splits
+from triage.adapters.feature_slices import featurizer_only
+from triage.adapters.run import _as_dates, _generate_splits
 from triage.adapters.temporal import TemporalConfig
 from triage.logging import get_logger
 from triage.sources import _quote_column, _quote_relation, fingerprint_relation
@@ -1059,7 +1060,7 @@ class _Experiment:
             cohort_query=config["cohort_config"]["query"],
             label_query=config["label_config"]["query"],
             label_columns=label_columns,
-            featurizer_config=_featurizer_only(feature_config),
+            featurizer_config=featurizer_only(feature_config),
             featurizer_tables=tuple(tables),
         )
 

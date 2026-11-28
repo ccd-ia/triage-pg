@@ -4,7 +4,7 @@ Seeds tiny source tables, builds a cohort + labels via the F1 builders, then ass
 TRAIN and a TEST matrix through :func:`triage.adapters.build_matrix`. Asserts the seam and
 the two ADR boundaries:
 
-* the artifact DAG (matrix -> [feature_group, cohort, labels]; test_matrix -> train_matrix);
+* the artifact DAG (matrix -> [one feature slice per date, cohort, labels]; test_matrix -> train_matrix);
 * ``triage.matrices`` rows keyed by ``matrix_uuid == as_uuid(artifact_id)``;
 * fit-based statistics persisted in the TRAIN matrix metadata;
 * **the leakage property** — a fit-based fill in the TEST matrix equals the TRAIN-computed
@@ -265,7 +265,7 @@ def test_train_then_test_matrix_full_lifecycle(db_pool_greenfield, tmp_path):
     assert mrow["matrix_kind"] == "train"
     assert mrow["num_entities"] == 3  # all three cohort entities on the one as_of_date
 
-    # artifact DAG: matrix -> [feature_group, cohort, labels]
+    # artifact DAG: matrix -> [one feature slice per date, cohort, labels]
     with engine.connection() as conn:
         parents = {
             r["parent_id"]
@@ -274,18 +274,19 @@ def test_train_then_test_matrix_full_lifecycle(db_pool_greenfield, tmp_path):
                 {"a": train.matrix_artifact_id},
             ).fetchall()
         }
-    assert parents == {train.feature_group_artifact_id, cohort, labels}
+    assert len(train.feature_slice_artifact_ids) == 1
+    assert parents == {*train.feature_slice_artifact_ids, cohort, labels}
 
-    # feature_group -> cohort edge
+    # a slice has no input edge (no cohort edge: GC would keep an old grid's cohort live)
     with engine.connection() as conn:
         fg_parents = [
             r["parent_id"]
             for r in conn.execute(
                 "select parent_id from triage.artifact_inputs where artifact_id = %(a)s",
-                {"a": train.feature_group_artifact_id},
+                {"a": train.feature_slice_artifact_ids[0]},
             ).fetchall()
         ]
-    assert fg_parents == [cohort]
+    assert fg_parents == []
 
     # fit-based stat persisted in TRAIN metadata: the mean over the TRAIN split only.
     feature = _mean_amount_feature(train.feature_names)
@@ -324,7 +325,7 @@ def test_train_then_test_matrix_full_lifecycle(db_pool_greenfield, tmp_path):
             ).fetchall()
         }
     assert train.matrix_artifact_id in test_parents
-    assert {cohort, labels, test.feature_group_artifact_id} <= test_parents
+    assert {cohort, labels, *test.feature_slice_artifact_ids} <= test_parents
 
     # ---- THE LEAKAGE PROPERTY ----------------------------------------------------------
     # Entity 2 has no orders -> its MEAN(amount) is NULL pre-fill on both sides. The fill it

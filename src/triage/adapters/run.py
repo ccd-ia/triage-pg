@@ -67,6 +67,7 @@ from triage.adapters.feature_groups import (
     mix_strategies,
     partition_features,
 )
+from triage.adapters.feature_slices import featurizer_only
 from triage.adapters.imputation import ImputationPolicy
 from triage.adapters.labels import build_labels
 from triage.adapters.matrix import MatrixResult, build_matrix, feature_labels
@@ -765,7 +766,7 @@ def _feature_subsets(
     all features = one run (today's behaviour). Present ⇒ partition the columns into groups
     (by ``source_entity`` parsed from the feature names, or explicit globs) and sweep the
     declared strategies into subsets. ``feature_groups`` is a triage-pg adapter concern and is
-    stripped from the config the featurizer sees (see :func:`_featurizer_only`), so featurizer
+    stripped from the config the featurizer sees (see :func:`featurizer_only`), so featurizer
     stays group-agnostic (ADR-0008).
 
     ``featurizer_config`` is the already-stripped config the matrices were built from; pass it
@@ -798,7 +799,7 @@ def _feature_subsets(
             labels = feature_labels(
                 featurizer_config
                 if featurizer_config is not None
-                else _featurizer_only(feature_config)
+                else featurizer_only(feature_config)
             )
         except Exception as exc:
             raise ValueError(
@@ -846,9 +847,9 @@ def _resolve_fanout(
     process is warm (the first call in a process also pays featurizer's import, ~0.3s).
     """
     try:
-        columns = list(feature_labels(_featurizer_only(feature_config)))
+        columns = list(feature_labels(featurizer_only(feature_config)))
         subsets = _feature_subsets(
-            feature_config, columns, _featurizer_only(feature_config)
+            feature_config, columns, featurizer_only(feature_config)
         )
     except Exception as exc:  # noqa: BLE001 — reported as "unknown", never raised
         logger.debug(f"fan-out not resolvable from feature_config alone: {exc}")
@@ -916,7 +917,7 @@ def _check_fanout_before_building(experiment_config: Mapping[str, Any]) -> None:
     feature_config = experiment_config.get("feature_config")
     if not isinstance(feature_config, Mapping):
         return
-    featurizer_config = _featurizer_only(feature_config)
+    featurizer_config = featurizer_only(feature_config)
     try:
         columns = list(feature_labels(featurizer_config))
     except Exception as exc:  # noqa: BLE001 — never mask the real failure with a guard's
@@ -932,15 +933,6 @@ def _check_fanout_before_building(experiment_config: Mapping[str, Any]) -> None:
         return
     if blocking:
         raise BaselinePreflightError(_format_baseline_refusal(blocking))
-
-
-def _featurizer_only(feature_config: Mapping[str, Any]) -> dict[str, Any]:
-    """The featurizer ER-graph config with the triage-pg-only ``feature_groups`` key removed.
-
-    featurizer must never see ``feature_groups`` (ADR-0008/0023): it would reject the unknown
-    key, and it would wrongly enter the feature_group derivation identity.
-    """
-    return {k: v for k, v in feature_config.items() if k != "feature_groups"}
 
 
 def _refresh_leaderboard(db_engine: DictRowPool) -> None:
@@ -1221,7 +1213,7 @@ def run_experiment(
     # de-dupe while keeping order; labels are built for every timespan a split will join.
     label_timespans = list(dict.fromkeys(label_timespans))
 
-    featurizer_config = _featurizer_only(feature_config)
+    featurizer_config = featurizer_only(feature_config)
 
     # The experiment (the PROBLEM) + the FIRST run. Feature-group strategies (ADR-0023) expand
     # into more runs once the feature columns are known (below); without them this is the only run.

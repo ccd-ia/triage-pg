@@ -226,7 +226,7 @@ def _survival_matrix(tmp_path, n=120, seed=3):
     write_parquet(LocalStorage(), uri, frame)
     return MatrixResult(
         matrix_artifact_id="m-art-surv",
-        feature_group_artifact_id="fg-art-surv",
+        feature_slice_artifact_ids=(),
         storage_uri=uri,
         num_entities=n,
         num_features=2,
@@ -266,7 +266,7 @@ def test_fit_estimator_survival_requires_label_pair(tmp_path):
     write_parquet(LocalStorage(), uri, frame)
     matrix_result = MatrixResult(
         matrix_artifact_id="m-art-ns",
-        feature_group_artifact_id="fg-art-ns",
+        feature_slice_artifact_ids=(),
         storage_uri=uri,
         num_entities=2,
         num_features=1,

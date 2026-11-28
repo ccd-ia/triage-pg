@@ -22,7 +22,7 @@ def _matrix(tmp_path, frame, feature_names):
     frame.write_parquet(uri)
     return MatrixResult(
         matrix_artifact_id="m-1",
-        feature_group_artifact_id="",
+        feature_slice_artifact_ids=(),
         storage_uri=uri,
         num_entities=frame.height,
         num_features=len(feature_names),

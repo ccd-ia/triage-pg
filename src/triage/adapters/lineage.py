@@ -78,9 +78,9 @@ class ModelLineage:
 def matrix_result_from_uuid(db_engine: DictRowPool, matrix_uuid: Any) -> MatrixResult:
     """Rebuild a :class:`MatrixResult` from its ``triage.matrices`` row (by ``matrix_uuid``).
 
-    ``feature_group_artifact_id`` is left empty — the forward/retrain path does not re-derive
-    the feature group from a reconstructed matrix; it passes the recovered featurizer config to
-    :func:`triage.adapters.matrix.build_matrix`, which derives a fresh feature-group node.
+    ``feature_slice_artifact_ids`` is left empty — the forward/retrain path does not re-derive
+    the slices of a reconstructed matrix; it passes the recovered featurizer config to
+    :func:`triage.adapters.matrix.build_matrix`, which derives the slices of its own dates.
     """
     with db_engine.connection() as conn:
         row = conn.execute(
@@ -96,7 +96,7 @@ def matrix_result_from_uuid(db_engine: DictRowPool, matrix_uuid: Any) -> MatrixR
         )
     return MatrixResult(
         matrix_artifact_id=row["artifact_id"],
-        feature_group_artifact_id="",
+        feature_slice_artifact_ids=(),
         storage_uri=row["storage_uri"],
         num_entities=row["num_entities"],
         num_features=row["num_features"],
@@ -109,8 +109,9 @@ def matrix_result_from_uuid(db_engine: DictRowPool, matrix_uuid: Any) -> MatrixR
 def parents_of(db_engine: DictRowPool, artifact_id: str) -> dict[str, str]:
     """The DAG parents of an artifact, as ``{kind: parent_artifact_id}``.
 
-    A train matrix's parents are its feature_group, cohort, and labels nodes. Returns the
-    last parent per kind (a matrix has exactly one parent of each kind that matters here).
+    A train matrix's parents are its feature slices (one ``feature_group`` per date), its
+    cohort and its labels. Returns the last parent per kind: callers read only the cohort and
+    the labels, of which a matrix has exactly one each.
     """
     with db_engine.connection() as conn:
         rows = conn.execute(

@@ -308,11 +308,12 @@ def test_run_experiment_end_to_end(db_pool_greenfield, tmp_path):
     first_split = result.splits[0]
     train_mx = first_split.train_matrix
     test_mx = first_split.test_matrix
-    # feature_group's parent is the cohort
-    assert parents_of(train_mx.feature_group_artifact_id) == {result.cohort_artifact_id}
-    # train matrix parents: feature_group, cohort, labels
+    # feature slices are roots: no cohort edge
+    for slice_id in train_mx.feature_slice_artifact_ids:
+        assert parents_of(slice_id) == set()
+    # train matrix parents: one slice per date, cohort, labels
     assert parents_of(train_mx.matrix_artifact_id) == {
-        train_mx.feature_group_artifact_id,
+        *train_mx.feature_slice_artifact_ids,
         result.cohort_artifact_id,
         result.labels_artifact_id,
     }

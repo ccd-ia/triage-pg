@@ -16,7 +16,7 @@ from typer.testing import CliRunner
 
 from triage.adapters.feature_groups import partition_features
 from triage.adapters.matrix import feature_labels
-from triage.adapters.run import _featurizer_only
+from triage.adapters.feature_slices import featurizer_only
 from triage.cli import app
 
 runner = CliRunner()
@@ -89,7 +89,7 @@ def test_cli_agrees_with_partitioning_on_truncated_names(tmp_path):
     feature_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))[
         "feature_config"
     ]
-    labels = feature_labels(_featurizer_only(feature_config))
+    labels = feature_labels(featurizer_only(feature_config))
     glob = "*frecuencia_cardiaca*"
     fragment = "frecuencia_cardiaca"
 

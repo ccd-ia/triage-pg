@@ -1660,14 +1660,14 @@ def _print_feature_columns(config_data: Mapping[str, Any], pattern: str) -> None
     """
     from triage.adapters.feature_groups import matches_globs
     from triage.adapters.matrix import feature_labels
-    from triage.adapters.run import _featurizer_only
+    from triage.adapters.feature_slices import featurizer_only
 
     feature_config = config_data.get("feature_config")
     if not feature_config:
         console.print("[red]feature_config block is required for --features.[/red]")
         raise typer.Exit(code=1)
 
-    labels = feature_labels(_featurizer_only(feature_config))
+    labels = feature_labels(featurizer_only(feature_config))
     matched = [c for c in labels if matches_globs(c, [pattern], labels=labels)]
     truncated = sum(1 for c in matched if c != labels[c])
 
