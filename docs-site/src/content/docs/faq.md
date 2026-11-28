@@ -96,6 +96,48 @@ matrices are rebuilt, not reused.
 
 ---
 
+## My first run after upgrading to stored feature slices rebuilt every matrix.
+
+From this release, triage-pg stores each date's features once and every matrix
+that holds that date reads them. The matrix's identity now names those stored
+features, and triage-pg's own version is part of every artifact's identity, so
+the first run after the upgrade builds features, matrices and models again.
+Later runs reuse them. No feature changes name or value. The rows of a matrix
+are now sorted by `as_of_date` and `entity_id`.
+
+---
+
+## Where do my features live now, and when are they reused?
+
+triage-pg computes the features of each `as_of_date` once and stores them as
+one Parquet file under `<storage root>/features/`. A matrix that holds that
+date reads the file instead of running the feature queries again. That covers
+three common cases:
+
+- You change the label query. The matrices are rebuilt, and featurizer does not
+  run.
+- You change the imputation policy. The same.
+- One Experiment has overlapping splits. Each date is computed once, not once
+  for every matrix that holds it. On the DirtyDuck tutorial that is 5 date
+  computations in place of 14.
+
+A change to the temporal grid builds the cohort and the labels again, which is
+cheap SQL, and reuses the stored features of every date the old and the new
+grid share. A change to the feature configuration or to the cohort query
+computes new features.
+
+The stored features take disk space: roughly as much again as the features
+inside the matrices. `triage gc` removes the files no live matrix uses.
+
+Stored features are reused for as long as each source's `version_label` stays
+the same. If you correct or backfill a source's data in place, change its
+version label (or reset the affected Experiments). Otherwise later runs reuse
+the features computed from the old data. A source with no version is never
+trusted across runs: its features are reused only within the run that
+computed them.
+
+---
+
 ## My first run after upgrading to v1.6.5 rebuilt every matrix.
 
 triage-pg v1.6.5 runs on featurizer v1.6.0. The engine version is part of every

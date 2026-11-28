@@ -116,9 +116,9 @@ What gets an artifact node, layer by layer:
 
 | Layer | Node grain | Output |
 |---|---|---|
-| Cohort | (cohort config, as_of_date) | date-slice of `triage.cohorts` |
-| Labels | (label config, as_of_date, label_timespan) | date-slice of `triage.labels` |
-| Features | (feature group, as_of_date) | date-slice of the group's feature table |
+| Cohort | (cohort config, union of split dates) | rows of `triage.cohorts` |
+| Labels | (label config, union of split dates, label_timespans) | rows of `triage.labels` |
+| Features | (featurizer config, cohort query, as_of_date) | one Parquet feature slice under `<storage_root>/features/` |
 | Matrix | one per split-side (train / test) | one Parquet file |
 | Model | (class, hyperparameters, seed) × train matrix | one model artifact |
 
@@ -134,6 +134,21 @@ reuse): cached dates are simply never re-run.
 Scale check: 7 years monthly (84 dates) × (15 groups + cohort + labels) ≈ 1.4k
 data-layer nodes per configuration; with matrices, edges, and a 50-point model
 grid, ~20k rows per substantial experiment — trivial for PostgreSQL.
+
+**As implemented (2026-11-28, #105).** Features are nodes per (featurizer
+config, cohort query, as_of_date), stored as one Parquet slice each
+(`adapters/feature_slices.py`). Cohort and labels remain one artifact over the
+union of split dates (see ADR-0015's 2026-07-03 note). A slice's identity
+leaves out that union, so a temporal-grid change rebuilds the cohort and the
+labels (cheap SQL) but reuses every feature slice whose date both grids share.
+A slice has no `artifact_inputs` edge to the cohort: that edge would keep an
+old grid's cohort live in GC for as long as a slice built under it is. The
+slice's provenance is the run that built it (`built_by_run`), whose
+`run_artifacts` list the cohort. A matrix build reads the slices that exist
+and runs featurizer once over the cohort pairs of the missing dates. Slices
+hold featurizer's raw output; its fit-free pass runs over the matrix's
+concatenated slices at assembly. Feature groups (§4.2) select columns at model
+time and do not enter slice identity.
 
 ### 4.2 Feature groups are an adapter concept
 
@@ -182,6 +197,9 @@ for provenance. The **test matrix takes the train matrix as a parent** —
 it consumes the fitted statistics (ADR-0009), so the leakage boundary is an
 explicit DAG edge. Changing imputation policy rebuilds matrices but reuses all
 cached per-date data nodes (a cheap join + fill).
+Since #105 this holds for features: an imputation-policy change, and likewise a
+label change, rebuilds the matrix from its stored slices without running
+featurizer.
 
 ### 4.6 Storage
 
