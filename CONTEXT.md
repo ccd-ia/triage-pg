@@ -132,6 +132,10 @@ _Avoid_: intersection set, shared sample, aligned rows
 A model's scored labeled rows over the labeled rows of its test date, averaged per model group; below 1 when a model abstains (a baseline without history) or the label covers entities outside the Cohort.
 _Avoid_: recall, support, completeness
 
+**Feature slice**:
+The Feature engine's raw output (no imputation) for the Cohort's entities at one as_of_date, stored once as Parquet under a `feature_group` Derivation over the featurizer config, the cohort config without its date list, the date and the Source pins. Every Matrix that contains that date reads it; labels, imputation and the temporal grid are outside its identity.
+_Avoid_: feature cache, feature store, feature group (the artifact kind, not the concept), partition
+
 ## Relationships
 
 - A **Registry** tracks many **Projects**; each **Project** is one database with many collaborating users.
@@ -143,6 +147,7 @@ _Avoid_: recall, support, completeness
 - A **Submission** records that a **Principal** asked a **Project** to run an **Experiment**; the resulting Run and **Predictions** live in the **Project** database — the **Registry** keeps only the audit row.
 - **Forward scores** append **Predictions** over time; monitoring compares each scoring window against the model group's **Reference window** (drift) and re-evaluates once labels arrive (realized outcomes). Survival experiments are evaluated by **C-index** on the same ranking spine.
 - Fairness reads **Predictions** grouped by **Protected group** (with τ verdicts); the **Fairness tree** routes attention to the disparity that matters for the intervention. A **Subset** re-runs every metric with the slice as the population. **Crosstabs** and **Error trees** are persisted diagnostics computed once from the Matrix (`triage postmodel`), read by CLI and dashboard alike.
+- A **Matrix** is assembled from one **Feature slice** per **as_of_date**; a slice is computed once and shared by every Matrix, **Run** and **Experiment** whose featurizer config, cohort query and **Source versions** match.
 - A **History period** belongs to an **Experiment**'s target history. **Common rows** are a **Subset** built from the model groups of one **Experiment**. **Coverage** is reported beside every group comparison and decides whether **Common rows** are needed.
 
 ## Flagged ambiguities
