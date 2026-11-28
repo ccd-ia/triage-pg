@@ -879,4 +879,12 @@ def target_history_config_errors(
                 "fill_missing_periods is set but there is no history_query to fill",
             )
         )
+    # The builder's subquery rule, here so the dry run and the CLI refuse a statement-ending
+    # ';' before anything is built (#110).
+    if isinstance(history_query, str) and history_query:
+        from triage.util.sql import subquery_template_error
+
+        message = subquery_template_error("history_query", history_query)
+        if message is not None:
+            errors.append(("history_query", message))
     return errors

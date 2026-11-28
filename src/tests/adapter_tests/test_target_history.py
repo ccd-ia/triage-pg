@@ -26,6 +26,7 @@ from triage.adapters.target_history import (
     pivot_series_to_history_columns,
     require_history_query,
     resolve_target_history,
+    target_history_config_errors,
     validate_history_query,
 )
 
@@ -493,6 +494,22 @@ def test_validate_history_query_refuses_a_statement_separator_naming_its_line(
         match=rf"history_query must be a single SELECT with no ';'.* line {line} ",
     ):
         validate_history_query(template)
+
+
+def test_the_config_check_refuses_a_statement_separator_in_the_history_query():
+    """The dry run, the CLI and run_experiment read these errors before anything is built."""
+    config = {
+        "history_query": f"{_HISTORY_SELECT}\nwhere k < {{as_of_date}}; delete from ev",
+        "history_period": "1 month",
+    }
+    ((path, message),) = target_history_config_errors(config)
+
+    assert path == "history_query"
+    assert "history_query must be a single SELECT with no ';'" in message
+    assert "line 2 " in message
+
+    commented = {**config, "history_query": f"{_HISTORY_SELECT} -- a; b\n"}
+    assert target_history_config_errors(commented) == []
 
 
 def test_validate_history_query_refuses_a_query_that_ends_in_a_line_comment():
