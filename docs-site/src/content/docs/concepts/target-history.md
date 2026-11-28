@@ -154,9 +154,15 @@ model group), and the lag-family baselines compute on the calendar positions
 they have. The lags themselves never fail a run: a missing label means the
 entity was outside the Cohort that date, not a zero.
 
+A run counts gaps over the cohort only. Rows the `history_query` returns for an
+entity outside the cohort at that as_of_date are dropped before the gap check,
+so a query written over a wider population than the cohort does not fail the
+run because of entities that never reach the matrix.
+
 `triage check history` runs the same placement without building anything. It
 renders the `history_query` at the last test as_of_date (or at each
-`--as-of DATE`) and counts the gaps. On the sparse query:
+`--as-of DATE`) and counts the gaps. It has no cohort to restrict to, so it
+counts every entity the query returns. On the sparse query:
 
 ```console
 $ triage check history experiment-regression-sparse.yaml

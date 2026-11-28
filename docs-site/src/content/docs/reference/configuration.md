@@ -576,7 +576,8 @@ a **raw-series** baseline (`SeasonalNaive`, `ETS`, `HoltWinters`, `Croston`,
   `entity_id, period, value`, with an `{as_of_date}` placeholder and its own
   knowledge-date discipline (`where knowledge_date < {as_of_date}`). Each value is
   placed in the reserved `_hist_*` columns at its calendar offset from the
-  as_of_date.
+  as_of_date. The query may cover more entities than the cohort: a matrix build
+  keeps only the entities in the cohort at each as_of_date, before it counts gaps.
 - `history_series_width` (int, default 24) — the number of `_hist_*` slots, one per
   period.
 - `history_period` (interval, **required with `history_query`**) — the length of one

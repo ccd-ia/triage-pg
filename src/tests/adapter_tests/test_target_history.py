@@ -386,6 +386,65 @@ def test_raw_series_excludes_future_knowledge(db_pool_greenfield):
     assert values == {5.0}  # only the pre-as_of-knowledge event survives
 
 
+def _seed_cohort(pool, pairs):
+    """Insert a cohort artifact + ``triage.cohorts`` rows — ``pairs`` = (entity_id, as_of)."""
+    with pool.connection() as conn:
+        conn.execute(
+            "insert into triage.artifacts (artifact_id, logical_id, kind, config) "
+            "values ('coh-art-1', 'coh-logical-1', 'cohort', '{}'::jsonb)"
+        )
+        for entity_id, as_of in pairs:
+            conn.execute(
+                "insert into triage.cohorts (cohort_hash, entity_id, as_of_date) "
+                "values ('coh-art-1', %(e)s, %(d)s)",
+                {"e": entity_id, "d": as_of},
+            )
+    return "coh-art-1"
+
+
+def test_raw_series_keeps_only_the_cohort_at_each_as_of_date(db_pool_greenfield):
+    """#108: with a cohort, each date keeps the entities in the cohort AT THAT DATE. Entity 1
+    is in the cohort on 2015-01-01 only, entity 2 on both dates, entity 3 on neither; the
+    query returns all three on both dates."""
+    pool = db_pool_greenfield
+    jan, feb = date(2015, 1, 1), date(2015, 2, 1)
+    _seed_events(
+        pool,
+        [(e, date(2014, 12, 1), date(2014, 12, 1), float(e)) for e in (1, 2, 3)],
+    )
+    cohort = _seed_cohort(pool, [(1, jan), (2, jan), (2, feb)])
+
+    restricted = build_target_history_series(
+        pool, HISTORY_QUERY, [jan, feb], cohort_artifact_id=cohort
+    )
+    unrestricted = build_target_history_series(pool, HISTORY_QUERY, [jan, feb])
+
+    def pairs(frame):
+        return frame.select("entity_id", "as_of_date").rows()
+
+    assert pairs(restricted) == [(1, jan), (2, jan), (2, feb)]
+    assert pairs(unrestricted) == [(e, d) for e in (1, 2, 3) for d in (jan, feb)]
+
+
+def test_raw_series_passes_a_percent_in_the_query_through(db_pool_greenfield):
+    """A ``%`` in the history_query (a modulo here) reaches the server as written, with and
+    without the cohort restriction. Up to 1.6.5 it was sent doubled: no parameter was bound,
+    so psycopg left the ``%%`` escape in place and the server read a ``%%`` operator."""
+    pool = db_pool_greenfield
+    jan = date(2015, 1, 1)
+    _seed_events(pool, [(1, date(2014, 12, 1), date(2014, 12, 1), 7.0)])
+    cohort = _seed_cohort(pool, [(1, jan)])
+    query = (
+        "select entity_id, date_trunc('month', period)::date as period,"
+        " (sum(value)::bigint % 5)::float8 as value from test_events"
+        " where knowledge_date < {as_of_date} and 'a%' like 'a%' group by 1, 2"
+    )
+
+    for kwargs in ({}, {"cohort_artifact_id": cohort}):
+        frame = build_target_history_series(pool, query, [jan], **kwargs)
+        assert frame.get_column("value").to_list() == [2.0]
+
+
 # ------------------------------------------------------------------ config validation
 
 

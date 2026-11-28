@@ -1134,6 +1134,8 @@ def _assemble(
 
     # The raw target-history series is placed and gap-checked FIRST, so a config whose
     # history has gaps fails before featurizer runs and long before any model is fitted.
+    # It is restricted to the cohort's pairs, like featurizer below: an entity outside the
+    # cohort never reaches the matrix, so its gaps must not fail the build (#108).
     history_pivot = None
     if target_history.history_query:
         if not target_history.history_period:
@@ -1142,7 +1144,10 @@ def _assemble(
                 + " series on the calendar"
             )
         series = build_target_history_series(
-            db_engine, target_history.history_query, as_of_dates
+            db_engine,
+            target_history.history_query,
+            as_of_dates,
+            cohort_artifact_id=cohort_artifact_id,
         )
         history_pivot = pivot_series_to_history_columns(
             series,
