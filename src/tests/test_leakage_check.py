@@ -859,5 +859,8 @@ def test_cli_a_template_with_a_semicolon_exits_2_before_connecting(
     assert connections == []
     assert "cohort_config.query" in _plain(result.output)
     assert "no ';'" in _plain(result.output)
-    with pytest.raises(LeakageCheckError, match=r"label_config\.query: .* no ';'"):
+    with pytest.raises(
+        LeakageCheckError,
+        match=r"label_config\.query must be a single SELECT with no ';'",
+    ):
         leakage._Experiment.from_config(_config(labels=CLEAN_LABELS + ";"))

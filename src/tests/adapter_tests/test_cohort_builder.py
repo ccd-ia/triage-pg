@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from triage.adapters.cohort import build_cohort
+from triage.adapters.cohort import _validate_template, build_cohort
 
 AS_OF_DATES = [date(2014, 1, 1), date(2014, 7, 1)]
 
@@ -176,4 +176,80 @@ def test_template_without_placeholder_rejected(db_pool_greenfield):
             cohort_query_template="select entity_id from events",
             as_of_dates=AS_OF_DATES,
             config={},
+        )
+
+
+# #110: the template is wrapped as a subquery, so a ';' that ends a statement is refused. A
+# ';' inside a comment or a string literal ends nothing and must not be.
+COMMENTED_COHORT_QUERY = (
+    "-- the roster; every entity seen before the date\n"
+    "select distinct entity_id from events\n"
+    "where event_date < {as_of_date} /* strictly before; the knowledge-date rule */\n"
+    "  and 'a;b' <> ''\n"
+)
+
+
+def test_a_semicolon_in_a_comment_or_a_literal_still_builds(db_pool_greenfield):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_events(engine)
+
+    cohort_hash = build_cohort(
+        engine,
+        run_id,
+        cohort_query_template=COMMENTED_COHORT_QUERY,
+        as_of_dates=AS_OF_DATES,
+        config={"query": COMMENTED_COHORT_QUERY},
+    )
+
+    assert _cohort_rows(engine, cohort_hash) == [
+        (1, date(2014, 1, 1)),
+        (2, date(2014, 1, 1)),
+        (1, date(2014, 7, 1)),
+        (2, date(2014, 7, 1)),
+        (3, date(2014, 7, 1)),
+    ]
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "select entity_id from events -- no report; counts as 0\nwhere d < {as_of_date}",
+        "select entity_id from events /* a; b */ where d < {as_of_date}",
+        "select entity_id from events where d < {as_of_date} and k <> 'it''s; fine'",
+        'select "a;b" as entity_id from events where d < {as_of_date}',
+        "select entity_id from events where d < {as_of_date} and k <> $$a;b$$",
+    ],
+    ids=["line-comment", "block-comment", "literal", "quoted-identifier", "dollar"],
+)
+def test_the_template_check_accepts_a_semicolon_that_ends_no_statement(template):
+    _validate_template(template)
+
+
+@pytest.mark.parametrize(
+    ("template", "line"),
+    [
+        (
+            "select entity_id\nfrom events\nwhere d < {as_of_date}; delete from events",
+            3,
+        ),
+        ("select entity_id from events where d < {as_of_date};\n", 1),
+    ],
+    ids=["separator", "trailing"],
+)
+def test_the_template_check_refuses_a_statement_separator_naming_its_line(
+    template, line
+):
+    with pytest.raises(
+        ValueError,
+        match=rf"cohort_query_template must be a single SELECT with no ';'.* line {line} ",
+    ):
+        _validate_template(template)
+
+
+def test_the_template_check_refuses_a_template_that_ends_in_a_line_comment():
+    """The wrapper's closing ``) sub`` would land inside the comment."""
+    with pytest.raises(ValueError, match=r"ends inside a '--' comment on line 2"):
+        _validate_template(
+            "select entity_id from events\nwhere d < {as_of_date} -- the roster"
         )

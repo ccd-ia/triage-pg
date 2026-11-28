@@ -22,6 +22,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from triage.util.sql import subquery_template_error
+
 __all__ = [
     "COHORT_CONFIG_KEYS",
     "LABEL_CONFIG_KEYS",
@@ -53,6 +55,16 @@ def _query_of(block: Mapping[str, Any]) -> str | None:
     return query if isinstance(query, str) and query else None
 
 
+def _subquery_errors(path: str, query: str) -> list[tuple[str, str]]:
+    """The builders' subquery rule (no statement-ending ';'), checked before they run (#110).
+
+    The label builder runs after the cohort is built, and the history builder after the
+    labels, so a template that only its builder refused failed minutes into a run.
+    """
+    message = subquery_template_error(path, query)
+    return [] if message is None else [(path, message)]
+
+
 def _unknown_key_errors(
     block: Mapping[str, Any], name: str, accepted: frozenset[str]
 ) -> list[tuple[str, str]]:
@@ -81,6 +93,8 @@ def cohort_config_errors(cohort_config: object) -> list[tuple[str, str]]:
                 "the cohort query must contain the {as_of_date} placeholder",
             )
         )
+    if query is not None:
+        errors += _subquery_errors("cohort_config.query", query)
     # The production cohort a forward score runs over (ADR-0032, #10). Optional, and
     # identity-neutral (run._problem_identity). Held to the same placeholder rule as the
     # training query, because build_cohort renders both the same way.
@@ -93,13 +107,15 @@ def cohort_config_errors(cohort_config: object) -> list[tuple[str, str]]:
                     "forward_query must be a non-empty SQL string returning entity_id",
                 )
             )
-        elif "{as_of_date}" not in forward_query:
-            errors.append(
-                (
-                    "cohort_config.forward_query",
-                    "the forward cohort query must contain the {as_of_date} placeholder",
+        else:
+            if "{as_of_date}" not in forward_query:
+                errors.append(
+                    (
+                        "cohort_config.forward_query",
+                        "the forward cohort query must contain the {as_of_date} placeholder",
+                    )
                 )
-            )
+            errors += _subquery_errors("cohort_config.forward_query", forward_query)
     return errors
 
 
@@ -126,6 +142,7 @@ def label_config_errors(
                         f"the label query must contain the {placeholder} placeholder",
                     )
                 )
+        errors += _subquery_errors("label_config.query", query)
     fill = label_config.get(MISSING_LABELS_KEY)
     path = f"label_config.{MISSING_LABELS_KEY}"
     if fill is not None:

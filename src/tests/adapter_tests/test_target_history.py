@@ -456,6 +456,51 @@ def test_validate_history_query_requires_placeholder_and_single_select():
     validate_history_query(HISTORY_QUERY)  # valid — no raise
 
 
+# #110: a partner history_query carried "-- a month with no report counts as 0; ..." and was
+# refused 6 minutes into its run. A ';' inside a comment or a literal ends no statement.
+_HISTORY_SELECT = "select entity_id, period, value from ev"
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        f"{_HISTORY_SELECT}\n-- a month with no report counts as 0; a month ...\n"
+        + "where k < {as_of_date}",
+        f"{_HISTORY_SELECT} /* one row per month; summed */ where k < {{as_of_date}}",
+        f"{_HISTORY_SELECT} where k < {{as_of_date}} and s <> 'it''s; fine'",
+        'select entity_id, period, "a;b" as value from ev where k < {as_of_date}',
+        f"{_HISTORY_SELECT} where k < {{as_of_date}} and s <> E'it\\'s; fine'",
+    ],
+    ids=["line-comment", "block-comment", "literal", "quoted-identifier", "e-string"],
+)
+def test_validate_history_query_accepts_a_semicolon_that_ends_no_statement(template):
+    validate_history_query(template)
+
+
+@pytest.mark.parametrize(
+    ("template", "line"),
+    [
+        (f"{_HISTORY_SELECT}\nwhere k < {{as_of_date}}\n; delete from ev", 3),
+        (f"{_HISTORY_SELECT} where k < {{as_of_date}} ;  \n", 1),
+    ],
+    ids=["separator", "trailing"],
+)
+def test_validate_history_query_refuses_a_statement_separator_naming_its_line(
+    template, line
+):
+    with pytest.raises(
+        ValueError,
+        match=rf"history_query must be a single SELECT with no ';'.* line {line} ",
+    ):
+        validate_history_query(template)
+
+
+def test_validate_history_query_refuses_a_query_that_ends_in_a_line_comment():
+    """The wrapper's closing ``) sub`` would land inside the comment."""
+    with pytest.raises(ValueError, match=r"ends inside a '--' comment on line 2"):
+        validate_history_query(f"{_HISTORY_SELECT}\nwhere k < {{as_of_date}} -- known")
+
+
 def test_require_history_query_enforces_raw_series_contract():
     grid = {"triage.component.catwalk.baselines.timeseries.HoltWinters": {}}
     with pytest.raises(HistoryQueryRequired, match="HoltWinters"):

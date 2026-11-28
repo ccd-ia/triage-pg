@@ -791,6 +791,46 @@ def test_run_refuses_an_unknown_problem_key_before_anything_is_built(
             assert n == 0, f"triage.{table} was written before the refusal"
 
 
+@pytest.mark.parametrize(
+    ("key", "query", "name"),
+    [
+        ("cohort_config", COHORT_QUERY, "cohort_config.query"),
+        ("label_config", LABEL_QUERY, "label_config.query"),
+        ("history_query", None, "history_query"),
+    ],
+    ids=["cohort", "label", "history"],
+)
+def test_run_refuses_a_statement_separator_before_anything_is_built(
+    db_pool_greenfield, tmp_path, key, query, name
+):
+    """#110: the label and history templates were checked only when their builders ran,
+    after the cohort (and the labels) had been built — 6 minutes into a partner run."""
+    engine = db_pool_greenfield
+    _seed_source(engine)
+    config = _experiment_config()
+    if key == "history_query":
+        config["history_query"] = _SPARSE_HISTORY + "\n; delete from orders"
+        config["history_period"] = "1 month"
+    else:
+        config[key] = {"query": query + "\n; delete from customers"}
+
+    with pytest.raises(ValueError, match=f"{name} must be a single SELECT .* line 2 "):
+        run_experiment(
+            engine,
+            config,
+            storage=LocalStorage(),
+            storage_root=str(tmp_path / "store"),
+            random_seed=42,
+        )
+
+    with engine.connection() as conn:
+        for table in ("experiments", "runs", "cohorts", "labels", "matrices"):
+            n = conn.execute(f"select count(*) as n from triage.{table}").fetchone()[
+                "n"
+            ]
+            assert n == 0, f"triage.{table} was written before the refusal"
+
+
 def test_the_train_label_fill_moves_only_what_it_changes(db_pool_greenfield, tmp_path):
     """#21: include_missing_labels_in_train_as is a training choice. The labels rows are the
     same either way, so the labels id must not move; the train matrices differ, and so does

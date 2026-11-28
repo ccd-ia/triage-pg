@@ -426,12 +426,11 @@ def validate_history_query(history_query_template: str) -> None:
             + " (ADR-0030 raw-series contract); got: "
             + repr(history_query_template)
         )
-    if ";" in history_query_template:
-        raise ValueError(
-            "history_query must be a single SELECT with no ';' — it is wrapped as a subquery;"
-            + " got: "
-            + repr(history_query_template)
-        )
+    from triage.util.sql import subquery_template_error
+
+    message = subquery_template_error("history_query", history_query_template)
+    if message is not None:
+        raise ValueError(message)
 
 
 def require_history_query(

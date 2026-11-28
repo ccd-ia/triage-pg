@@ -32,6 +32,7 @@ from datetime import date
 from typing import LiteralString, cast, Any
 
 from triage.util.db import DictRowPool
+from triage.util.sql import subquery_template_error
 
 from triage.artifacts import (
     begin_artifact,
@@ -55,8 +56,8 @@ __all__ = [
 COHORT_KIND = "cohort"
 COHORT_OUTPUT_REF = "triage.cohorts"
 
-# A cohort query may not contain its own semicolons (it is wrapped as a subquery);
-# the only placeholder it may carry is {as_of_date}.
+# A cohort query may not end a statement with ';' (it is wrapped as a subquery; a ';' in
+# a comment or a literal is fine, #110); the only placeholder it may carry is {as_of_date}.
 _REQUIRED_PLACEHOLDER = "{as_of_date}"
 
 
@@ -66,12 +67,9 @@ def _validate_template(cohort_query_template: str) -> None:
             "cohort_query_template must contain the {as_of_date} placeholder"
             + f" (CLAUDE.md cohort-query contract); got: {cohort_query_template!r}"
         )
-    if ";" in cohort_query_template:
-        raise ValueError(
-            "cohort_query_template must be a single SELECT with no ';' — it is wrapped"
-            + " as a subquery; got: "
-            + repr(cohort_query_template)
-        )
+    message = subquery_template_error("cohort_query_template", cohort_query_template)
+    if message is not None:
+        raise ValueError(message)
 
 
 def render_cohort_query(template: str, as_of_date: date) -> str:

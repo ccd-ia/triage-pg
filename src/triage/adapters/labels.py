@@ -28,6 +28,7 @@ from datetime import date
 from typing import LiteralString, cast, Any
 
 from triage.util.db import DictRowPool
+from triage.util.sql import subquery_template_error
 
 from triage.artifacts import (
     begin_artifact,
@@ -69,12 +70,9 @@ def _validate_template(label_query_template: str) -> None:
                 + " (CLAUDE.md label-query contract); got: "
                 + repr(label_query_template)
             )
-    if ";" in label_query_template:
-        raise ValueError(
-            "label_query_template must be a single SELECT with no ';' — it is wrapped"
-            + " as a subquery; got: "
-            + repr(label_query_template)
-        )
+    message = subquery_template_error("label_query_template", label_query_template)
+    if message is not None:
+        raise ValueError(message)
 
 
 def label_value_columns(problem_type: str) -> tuple[str, ...]:
