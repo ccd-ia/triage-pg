@@ -831,6 +831,42 @@ def test_run_refuses_a_statement_separator_before_anything_is_built(
             assert n == 0, f"triage.{table} was written before the refusal"
 
 
+def test_a_history_query_separator_is_refused_by_the_config_check_before_any_build(
+    db_pool_greenfield, tmp_path, monkeypatch
+):
+    """#110: the refusal comes from target_history_config_errors, in the fail-fast block —
+    not from a builder, and not from validate_history_query after it."""
+    import triage.adapters.run as run_module
+
+    def _not_reached(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("reached past the config check")
+
+    for name in ("build_cohort", "build_labels", "validate_history_query"):
+        monkeypatch.setattr(run_module, name, _not_reached)
+    engine = db_pool_greenfield
+    _seed_source(engine)
+    config = _experiment_config()
+    config["history_query"] = _SPARSE_HISTORY + "\n; delete from orders"
+    config["history_period"] = "1 month"
+
+    dry_run = run_module.validate_experiment_config(config)
+    assert [e["path"] for e in dry_run["errors"]] == ["history_query"]
+
+    with pytest.raises(
+        ValueError, match="history_query must be a single SELECT .* line 2 "
+    ):
+        run_experiment(
+            engine,
+            config,
+            storage=LocalStorage(),
+            storage_root=str(tmp_path / "store"),
+            random_seed=42,
+        )
+    with engine.connection() as conn:
+        n = conn.execute("select count(*) as n from triage.experiments").fetchone()["n"]
+    assert n == 0
+
+
 def test_the_train_label_fill_moves_only_what_it_changes(db_pool_greenfield, tmp_path):
     """#21: include_missing_labels_in_train_as is a training choice. The labels rows are the
     same either way, so the labels id must not move; the train matrices differ, and so does

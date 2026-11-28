@@ -1176,8 +1176,10 @@ def run_experiment(
     # while doing nothing, and a bad label fill would only surface at matrix assembly (#21).
     validate_cohort_config(cohort_config)
     validate_label_config(label_config, problem_type)
-    # resolve_target_history checks the history_query again, but only after the cohort and
-    # the labels are built (#110).
+    # resolve_target_history checks the target-history keys and the history_query again, but
+    # only after the cohort and the labels are built (#110).
+    for _path, message in target_history_config_errors(experiment_config):
+        raise ValueError(message)
     history_query = experiment_config.get("history_query")
     if history_query:
         validate_history_query(history_query)
