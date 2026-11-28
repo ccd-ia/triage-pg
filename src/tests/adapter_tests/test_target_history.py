@@ -550,3 +550,102 @@ def test_lag_label_dates_step_back_from_the_latest_closed_window():
         date(2014, 10, 1), "3 months", ["6 months", "1 month"], 3
     ) == [date(2014, 7, 1), date(2014, 6, 1), date(2014, 5, 1)]
     assert lag_label_dates(date(2014, 10, 1), "6 months", ["6 months"], 0) == []
+
+
+def _series_the_old_way(pool, template, as_of_dates, cohort):
+    """The pre-#109 read, kept as the reference: one dict per row, one frame at the end."""
+    from psycopg import sql
+
+    rows = []
+    with pool.connection() as conn:
+        for as_of in as_of_dates:
+            rendered = template.format(as_of_date=f"'{as_of}'")
+            query = sql.SQL(
+                "select sub.entity_id, sub.period, sub.value from ({}) sub"
+                " where exists (select 1 from triage.cohorts c where c.cohort_hash = {}"
+                " and c.as_of_date = {} and c.entity_id = sub.entity_id)"
+            ).format(sql.SQL(rendered), sql.Literal(cohort), sql.Literal(as_of))
+            rows += [{**r, "as_of_date": as_of} for r in conn.execute(query).fetchall()]
+    schema = {
+        "entity_id": pl.Int64,
+        "as_of_date": pl.Date,
+        "period": pl.Date,
+        "value": pl.Float64,
+    }
+    return (
+        pl.DataFrame(rows, schema_overrides=schema)
+        .select(list(schema))
+        .sort(["entity_id", "as_of_date", "period"])
+    )
+
+
+def test_raw_series_read_column_wise_matches_the_row_wise_read(db_pool_greenfield):
+    """#109: the column-wise COPY read returns what the dict-per-row read returned — same
+    schema, order and values, floats bit for bit — over two dates, a cohort, a '%' in the
+    SQL, a float, an integer and a numeric value, a NULL (stays null) and a NaN (stays NaN).
+    A numeric NaN is read by the new path only: the old one could not build a frame from
+    ``Decimal('NaN')`` (polars panics)."""
+    pool = db_pool_greenfield
+    jan, feb = date(2015, 1, 1), date(2015, 2, 1)
+    with pool.connection() as conn:
+        conn.execute(
+            "create table mixed_history (entity_id int, period date, amount float8,"
+            " n int, knowledge_date date)"
+        )
+        conn.execute(
+            "insert into mixed_history values"
+            " (1, date '2014-10-01', 1.0 / 3, 8, date '2014-10-01'),"
+            " (1, date '2014-11-01', 1.25, 3, date '2014-11-01'),"
+            " (1, date '2014-12-01', null, 4, date '2014-12-01'),"
+            " (2, date '2014-12-01', 'NaN', 5, date '2014-12-01'),"
+            " (2, date '2015-01-01', 7.5, 6, date '2015-01-01'),"
+            " (3, date '2014-12-01', 9, 7, date '2014-12-01')"
+        )
+    cohort = _seed_cohort(pool, [(1, jan), (2, jan), (1, feb), (2, feb)])
+    queries = [
+        "select entity_id, period, amount as value from mixed_history"
+        " where knowledge_date < {as_of_date} and 'x%' like 'x%'",
+        "select entity_id, period, n % 5 as value from mixed_history"
+        " where knowledge_date < {as_of_date}",
+        "select entity_id, period, amount::numeric(6, 2) as value from mixed_history"
+        " where knowledge_date < {as_of_date} and amount is distinct from 'NaN'",
+    ]
+
+    for query, n_rows in zip(queries, (9, 9, 7), strict=True):
+        new = build_target_history_series(
+            pool, query, [jan, feb], cohort_artifact_id=cohort
+        )
+        old = _series_the_old_way(pool, query, [jan, feb], cohort)
+        assert new.schema == old.schema
+        assert new.height == old.height == n_rows
+        assert new.equals(old, null_equal=True)
+
+    amounts = build_target_history_series(
+        pool, queries[0], [jan], cohort_artifact_id=cohort
+    ).get_column("value")
+    assert amounts.null_count() == 1
+    assert amounts.is_nan().sum() == 1
+    numeric_nan = build_target_history_series(
+        pool,
+        "select entity_id, period, amount::numeric as value from mixed_history"
+        " where knowledge_date < {as_of_date}",
+        [jan],
+        cohort_artifact_id=cohort,
+    ).get_column("value")
+    assert numeric_nan.is_nan().sum() == 1
+    assert numeric_nan.null_count() == 1
+
+
+def test_raw_series_with_no_rows_has_the_contract_schema(db_pool_greenfield):
+    pool = db_pool_greenfield
+    _seed_events(pool, [])
+    frame = build_target_history_series(pool, HISTORY_QUERY, [date(2015, 1, 1)])
+    assert frame.height == 0
+    assert frame.schema == pl.Schema(
+        {
+            "entity_id": pl.Int64,
+            "as_of_date": pl.Date,
+            "period": pl.Date,
+            "value": pl.Float64,
+        }
+    )

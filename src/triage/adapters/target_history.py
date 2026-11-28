@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any, LiteralString, cast
 
-from psycopg import sql
+from psycopg import Connection, sql
+from psycopg.rows import DictRow
 
 from triage.logging import get_logger
 from triage.util.db import DictRowPool
@@ -360,25 +361,21 @@ def build_target_history_series(
         "period": pl.Date,
         "value": pl.Float64,
     }
-    collected: list[dict[str, Any]] = []
+    frames: list[pl.DataFrame] = []
     with db_engine.connection() as conn:
         for as_of_date in as_of_dates:
             rendered = history_query_template.format(as_of_date=f"'{as_of_date}'")
             query = _history_select(rendered, as_of_date, cohort_artifact_id)
-            for r in conn.execute(query).fetchall():
-                collected.append(
-                    {
-                        "entity_id": r["entity_id"],
-                        "as_of_date": as_of_date,
-                        "period": r["period"],
-                        "value": r["value"],
-                    }
+            day = _copy_history_frame(conn, query)
+            if day.height:
+                frames.append(
+                    day.with_columns(
+                        pl.lit(as_of_date, dtype=pl.Date).alias("as_of_date")
+                    ).select(list(schema))
                 )
-    if not collected:
+    if not frames:
         return pl.DataFrame(schema=schema)
-    frame = pl.DataFrame(collected, schema_overrides=schema).sort(
-        ["entity_id", "as_of_date", "period"]
-    )
+    frame = pl.concat(frames).sort(["entity_id", "as_of_date", "period"])
     logger.debug(
         "target-history raw series: %d rows over %d as_of_date(s)",
         frame.height,
@@ -411,8 +408,48 @@ def _history_select(
             as_of_date=sql.Literal(as_of_date),
         )
     return sql.SQL(
-        "select sub.entity_id, sub.period, sub.value from ({user_sql}) sub{restriction}"
+        "select sub.entity_id::bigint, sub.period::date, sub.value::float8"
+        + " from ({user_sql}) sub{restriction}"
     ).format(user_sql=user_sql, restriction=restriction)
+
+
+def _copy_history_frame(conn: Connection[DictRow], query: sql.Composed):
+    """One date's ``entity_id, period, value`` rows, read column-wise into a Polars frame.
+
+    The rows leave PostgreSQL by ``COPY ... (format csv)`` and Polars parses the text in one
+    pass, so no Python object is made per row (#109): memory holds this date's text and its
+    frame, not a dict per row of every date. Three details keep the text exact. ``period``
+    travels as days since 1970-01-01, which does not depend on the server's DateStyle.
+    ``extra_float_digits = 3`` makes PostgreSQL 11 print every float8 exactly (12 and later
+    already do). An empty field is a NULL and stays null; ``NaN`` and ``±Infinity`` parse as
+    floats.
+    """
+    import io
+
+    import polars as pl
+
+    buffer = io.BytesIO()
+    copy_sql = sql.SQL(
+        "copy (select h.entity_id, h.period - date '1970-01-01', h.value from ({}) h)"
+        + " to stdout (format csv)"
+    ).format(query)
+    with conn.cursor() as cur:
+        cur.execute("set local extra_float_digits = 3")
+        with cur.copy(copy_sql) as copy:
+            for block in copy:
+                buffer.write(block)
+    if not buffer.tell():
+        return pl.DataFrame(
+            schema={"entity_id": pl.Int64, "period": pl.Date, "value": pl.Float64}
+        )
+    buffer.seek(0)
+    frame = pl.read_csv(
+        buffer,
+        has_header=False,
+        new_columns=["entity_id", "period", "value"],
+        schema={"entity_id": pl.Int64, "period": pl.Int32, "value": pl.Float64},
+    )
+    return frame.with_columns(pl.col("period").cast(pl.Date))
 
 
 # ----------------------------------------------------------------------- config validation
