@@ -74,11 +74,12 @@ which slices were reused.
 from __future__ import annotations
 
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
@@ -101,6 +102,9 @@ from triage.adapters.feature_slices import (
     slice_derivation,
 )
 from triage.adapters.temporal import TemporalConfig
+
+if TYPE_CHECKING:
+    from featurizer import Featurizer
 from triage.artifacts import (
     begin_artifact,
     get_artifact,
@@ -267,18 +271,28 @@ def feature_labels(featurizer_config: Mapping[str, Any]) -> dict[str, str]:
     way on a fresh database and another way on a re-run would be a worse defect than the
     truncation it fixes.
     """
+    with _featurizer_from(featurizer_config) as featurizer:
+        return {entry.column: entry.label for entry in featurizer.feature_manifest}
+
+
+@contextmanager
+def _featurizer_from(
+    featurizer_config: Mapping[str, Any], *, paired: bool = False
+) -> Iterator[Featurizer]:
+    """A validated ``Featurizer`` for ``featurizer_config``, its YAML file kept until exit.
+
+    featurizer takes a config path, so the rendered YAML goes to a temporary file that is
+    removed when the block ends.
+    """
     from featurizer import Featurizer
 
-    config_yaml = _featurizer_config_yaml(featurizer_config)
     with tempfile.NamedTemporaryFile(
         "w", suffix=".yaml", delete=False, encoding="utf-8"
     ) as handle:
-        handle.write(config_yaml)
+        handle.write(_featurizer_config_yaml(featurizer_config, paired=paired))
         config_path = handle.name
-
     try:
-        featurizer = Featurizer(config_path, validate=True)
-        return {entry.column: entry.label for entry in featurizer.feature_manifest}
+        yield Featurizer(config_path, validate=True)
     finally:
         Path(config_path).unlink(missing_ok=True)
 
@@ -290,19 +304,10 @@ def _target_id_column(featurizer_config: Mapping[str, Any]) -> str:
     connection. The feature-slice path needs it when every slice hits and featurizer never
     runs.
     """
-    from featurizer import Featurizer
-
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".yaml", delete=False, encoding="utf-8"
-    ) as handle:
-        handle.write(_featurizer_config_yaml(featurizer_config))
-        config_path = handle.name
-    try:
-        featurizer = Featurizer(config_path, validate=True)
-    finally:
-        Path(config_path).unlink(missing_ok=True)
-    assert featurizer.target.id is not None  # validate=True guarantees a target id
-    return featurizer.target.id.name
+    with _featurizer_from(featurizer_config) as featurizer:
+        target = featurizer.target
+    assert target.id is not None  # validate=True guarantees a target id
+    return target.id.name
 
 
 def _run_featurizer(
@@ -322,17 +327,7 @@ def _run_featurizer(
     the feature-slice path passes ``False`` and runs that pass later, over the matrix's
     concatenated slices. The keys ``(as_of_date, <target id>)`` are left untouched.
     """
-    from featurizer import Featurizer
-
-    config_yaml = _featurizer_config_yaml(featurizer_config, paired=True)
-    with tempfile.NamedTemporaryFile(
-        "w", suffix=".yaml", delete=False, encoding="utf-8"
-    ) as handle:
-        handle.write(config_yaml)
-        config_path = handle.name
-
-    try:
-        featurizer = Featurizer(config_path, validate=True)
+    with _featurizer_from(featurizer_config, paired=True) as featurizer:
         assert featurizer.target.id is not None  # validate=True guarantees a target id
         target_id_col = featurizer.target.id.name
 
@@ -348,8 +343,6 @@ def _run_featurizer(
             if not hasattr(table, "column_names"):  # an OrderedDict of column groups
                 table = _merge_arrow_groups(table, target_id_col)
         table = _drop_carried_keys(table, featurizer)
-    finally:
-        Path(config_path).unlink(missing_ok=True)
     return table, target_id_col
 
 
