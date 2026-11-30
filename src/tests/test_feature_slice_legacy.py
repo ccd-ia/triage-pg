@@ -135,3 +135,69 @@ def test_scoped_reset_over_old_and_new_matrices(db_pool_greenfield, tmp_path):
     delete_external(result)
     assert not result.failed
     assert all(not Path(r).exists() for r in slice_refs)
+
+
+def test_model_lineage_over_old_and_new_matrices(db_pool_greenfield, tmp_path):
+    """``reconstruct_model_lineage`` (behind ``triage lineage``, ``score`` and ``retrain``)
+    resolves a model whose train matrix has slice parents, and the same model once its matrix
+    is rewired to a pre-upgrade sentinel feature_group with a cohort edge."""
+    from tests.adapter_tests.test_run_orchestration import (
+        _experiment_config,
+        _seed_source,
+    )
+    from triage.adapters.lineage import reconstruct_model_lineage
+    from triage.adapters.run import run_experiment
+    from triage.profiles.storage import LocalStorage
+
+    engine = db_pool_greenfield
+    _seed_source(engine)
+    result = run_experiment(
+        engine,
+        _experiment_config(),
+        storage=LocalStorage(),
+        storage_root=str(tmp_path / "store"),
+        random_seed=42,
+    )
+    model_id = result.runs[0].splits[0].model_ids[0]
+    new = reconstruct_model_lineage(engine, model_id)
+    matrix_id = new.train_matrix_artifact_id
+    with engine.connection() as conn:
+        slice_parents = conn.execute(
+            "select i.parent_id from triage.artifact_inputs i"
+            " join triage.artifacts a on a.artifact_id = i.parent_id"
+            " where i.artifact_id = %(m)s and a.kind = 'feature_group'",
+            {"m": matrix_id},
+        ).fetchall()
+    assert slice_parents, "a new matrix has one feature_group parent per date"
+
+    # Rewire the matrix as a pre-upgrade build: one sentinel feature_group with a cohort edge.
+    run_id = str(result.runs[0].run_id)
+    legacy_fg = derive("feature_group", {"legacy": True}, source_pins=PINS)
+    begin_artifact(
+        engine,
+        legacy_fg,
+        "feature_group",
+        {"legacy": True},
+        source_pins=PINS,
+        run_id=run_id,
+        parents=[parents_of(engine, matrix_id)["cohort"]],
+    )
+    mark_built(engine, legacy_fg.id, output_ref=FEATURE_GROUP_OUTPUT_REF)
+    with engine.connection() as conn:
+        conn.execute(
+            "delete from triage.artifact_inputs i using triage.artifacts a"
+            " where a.artifact_id = i.parent_id and i.artifact_id = %(m)s"
+            " and a.kind = 'feature_group'",
+            {"m": matrix_id},
+        )
+        conn.execute(
+            "insert into triage.artifact_inputs (artifact_id, parent_id)"
+            " values (%(m)s, %(p)s)",
+            {"m": matrix_id, "p": legacy_fg.id},
+        )
+    old = reconstruct_model_lineage(engine, model_id)
+
+    assert old.featurizer_config == new.featurizer_config
+    assert old.cohort_config == new.cohort_config
+    assert old.label_config == new.label_config
+    assert old.fit_feature_list == new.fit_feature_list

@@ -414,17 +414,17 @@ def gc_candidates(pool: DictRowPool, min_age_days: int = 0) -> list[dict[str, An
 def collect(pool: DictRowPool, artifact_ids: Sequence[str]) -> list[dict[str, Any]]:
     """Output GC: delete in-PG outputs and mark rows 'collected' (ADR-0017).
 
-        Rows, lineage, and pins stay — provenance is never collected, and a
-        collected artifact transparently rebuilds on its next cache miss.
+    Rows, lineage, and pins stay — provenance is never collected, and a
+    collected artifact transparently rebuilds on its next cache miss.
 
-        cohort/labels date-slices are deleted here. File-backed outputs (matrices,
-        models) and adapter-owned feature tables are returned as
-        ``{artifact_id, kind, output_ref}`` for the caller to delete through the
-        storage layer — their rows are still marked 'collected' first, which is
-        safe: a leftover file is overw    A feature slice is file-backed like a matrix and is returned for deletion. A
-        pre-upgrade feature_group row (``FEATURE_GROUP_OUTPUT_REF``) has neither an
-        in-PG slice nor a file, so it is just marked 'collected'.
-    ead need a ``DROP TABLE`` handler here.
+    cohort/labels date-slices are deleted here. File-backed outputs (matrices,
+    models, feature slices) are returned as ``{artifact_id, kind, output_ref}``
+    for the caller to delete through the storage layer — their rows are still
+    marked 'collected' first, which is safe: a leftover file is overwritten on
+    rebuild, never served stale.
+
+    A pre-upgrade feature_group row (``FEATURE_GROUP_OUTPUT_REF``) has neither an
+    in-PG slice nor a file, so it is just marked 'collected'.
     """
     needs_external_deletion: list[dict[str, Any]] = []
     with pool.connection() as conn:
