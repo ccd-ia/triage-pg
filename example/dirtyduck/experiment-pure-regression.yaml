@@ -128,8 +128,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
 # REGRESSORS (continuous target). .predict() returns the point estimate.
 grid_config:

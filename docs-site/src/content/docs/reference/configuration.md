@@ -326,7 +326,6 @@ feature_config:
   relationships:
     - parent: { entity: facilities, key: entity_id }
       child:  { entity: inspections, key: entity_id }
-      temporal: { mode: as_of }
   # optional — expands ONE experiment into several runs:
   feature_groups:
     group_by: source_entity

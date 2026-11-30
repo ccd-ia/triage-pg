@@ -123,8 +123,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
 # Deep grid: tests whether more model capacity converts the v0.4.0 one-hot
 # categoricals into a real metric win vs the shallow baseline (~0.57 AUC).

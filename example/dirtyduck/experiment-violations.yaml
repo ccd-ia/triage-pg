@@ -155,8 +155,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
   # The question this config exists to answer, made legible (ADR-0023): one Experiment,
   # four Runs — all features, and leave-one-out of each named group — whose leaderboards

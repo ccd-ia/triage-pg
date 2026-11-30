@@ -189,24 +189,18 @@ feature_config:
       child:
         entity: resources
         key: entity_id
-      temporal:
-        mode: as_of
     - parent:
         entity: projects
         key: teacher_acctid
       child:
         entity: teacher_history
         key: teacher_acctid
-      temporal:
-        mode: as_of
     - parent:
         entity: projects
         key: schoolid
       child:
         entity: school_history
         key: schoolid
-      temporal:
-        mode: as_of
 
 grid_config:
   'sklearn.ensemble.RandomForestClassifier':

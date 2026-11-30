@@ -179,8 +179,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
   # Feature groups + mixing strategies (ADR-0023). Optional. Uncomment to expand this ONE
   # experiment into several RUNS (ADR-0022), one per feature subset, so you can ask "do the
