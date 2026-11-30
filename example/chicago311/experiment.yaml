@@ -160,8 +160,6 @@ feature_config:
       child:
         entity: area_backlog
         key: community_area
-      temporal:
-        mode: as_of
     # type_demand: how much of this service type is being requested right now? Keyed on
     # sr_short_code (1:1 with sr_type) so the demand grouping matches the sr_type feature without
     # sr_type doubling as both a join key and a one-hot column.
@@ -171,8 +169,6 @@ feature_config:
       child:
         entity: type_demand
         key: sr_short_code
-      temporal:
-        mode: as_of
 
   # Feature groups + mixing strategies (ADR-0023). Optional. Uncomment to fan this ONE experiment
   # out into several RUNS (ADR-0022) — one per feature subset — e.g. "do the area/type backlog

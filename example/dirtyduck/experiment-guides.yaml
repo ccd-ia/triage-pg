@@ -175,8 +175,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
   # Two feature groups, swept into three Runs of this one experiment (ADR-0023):
   #   all                     every column

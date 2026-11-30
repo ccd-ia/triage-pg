@@ -160,16 +160,12 @@ feature_config:
       child:
         entity: area_backlog
         key: community_area
-      temporal:
-        mode: as_of
     - parent:
         entity: requests
         key: sr_short_code
       child:
         entity: type_demand
         key: sr_short_code
-      temporal:
-        mode: as_of
 
 grid_config:
   'sklearn.ensemble.RandomForestClassifier':

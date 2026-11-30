@@ -140,16 +140,12 @@ feature_config:
       child:
         entity: area_backlog
         key: community_area
-      temporal:
-        mode: as_of
     - parent:
         entity: requests
         key: sr_short_code
       child:
         entity: type_demand
         key: sr_short_code
-      temporal:
-        mode: as_of
 
 # Survival estimators (ADR-0026: scikit-survival, the `triage[survival]` extra). ScaledCoxPH
 # is the house wrapper (MinMaxScaler + Cox — raw CoxPHSurvivalAnalysis overflows on unscaled

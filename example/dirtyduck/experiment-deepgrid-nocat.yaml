@@ -87,8 +87,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
 # Deep grid: same grid as experiment-deepgrid.yaml, but this variant DROPS the
 # facility_type + zip_code categoricals (only inspection-aggregation features

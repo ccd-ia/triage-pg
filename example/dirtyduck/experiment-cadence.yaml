@@ -118,8 +118,6 @@ feature_config:
       child:
         entity: inspections
         key: entity_id
-      temporal:
-        mode: as_of
 
 # Small grid: one real model, one interpretable linear, one floor. The cadence story
 # reads the same from 3 models as from 8, and this config exists to be run.

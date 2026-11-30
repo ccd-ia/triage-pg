@@ -100,8 +100,6 @@ feature_config:
       child:
         entity: facility_history
         key: entity_id
-      temporal:
-        mode: as_of
 
 # Tiny grid: this variant exists to teach the regime, not to tune models.
 grid_config:
