@@ -1169,3 +1169,108 @@ def test_history_gaps_outside_the_cohort_do_not_fail_the_build(
     assert sorted(frame.get_column("entity_id").to_list()) == [1, 2, 3]
     row = frame.filter(pl.col("entity_id") == 1).to_dicts()[0]
     assert [row["_hist_5"], row["_hist_6"], row["_hist_7"]] == [1.0, 2.0, 3.0]
+
+
+# ---------------------------------------------------------------------------------------------
+# Missing-value flags as features (#117): `zero` and `zero_noflag` must build different matrices.
+# ---------------------------------------------------------------------------------------------
+
+
+def _build_pair(engine, run_id, policy, storage, cohort, labels):
+    """A train matrix and its test matrix under ``policy``."""
+    common: dict[str, Any] = dict(
+        featurizer_config=_featurizer_config(),
+        cohort_artifact_id=cohort,
+        labels_artifact_id=labels,
+        temporal_config=_temporal_config(),
+        imputation_policy=policy,
+        label_timespan=LABEL_TIMESPAN,
+        storage=LocalStorage(),
+        storage_root=storage,
+        source_pins={"customers": "v1", "orders": "v1", "label_src": "v1"},
+    )
+    train = build_matrix(
+        engine,
+        run_id,
+        matrix_kind="train",
+        as_of_dates=[TRAIN_AS_OF],
+        lookback="6 months",
+        **common,
+    )
+    test = build_matrix(
+        engine,
+        run_id,
+        matrix_kind="test",
+        as_of_dates=[TEST_AS_OF],
+        train_matrix_artifact_id=train.matrix_artifact_id,
+        **common,
+    )
+    return train, test
+
+
+def test_missing_flags_follow_the_imputation_rule(db_pool_greenfield, tmp_path):
+    """A flagging rule trains on ``__missing``; ``zero_noflag`` neither trains on nor writes it.
+
+    Before #117 both policies built the same feature list: every ``__missing`` column was
+    written to the Parquet and then removed from ``feature_names``.
+    """
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_source(engine)
+    cohort, labels = _build_cohort_and_labels(engine, run_id, [TRAIN_AS_OF, TEST_AS_OF])
+
+    flagged = ImputationPolicy.model_validate(
+        {"all": {"type": "zero"}, "mean": {"type": "mean"}}
+    )
+    noflag = ImputationPolicy.model_validate(
+        {"all": {"type": "zero_noflag"}, "mean": {"type": "mean"}}
+    )
+    train_f, test_f = _build_pair(
+        engine, run_id, flagged, str(tmp_path / "f"), cohort, labels
+    )
+    train_n, test_n = _build_pair(
+        engine, run_id, noflag, str(tmp_path / "n"), cohort, labels
+    )
+
+    base = [n for n in train_f.feature_names if not n.endswith("__missing")]
+    flags_f = [n for n in train_f.feature_names if n.endswith("__missing")]
+    flags_n = [n for n in train_n.feature_names if n.endswith("__missing")]
+
+    # `zero` and the fit-based `mean` both flag: one flag per feature, data-independent.
+    assert sorted(flags_f) == sorted(f"{n}__missing" for n in base)
+    # `zero_noflag` flags nothing; the fit-based `mean` keeps its flag (D2).
+    mean_flags = sorted(f"{n}__missing" for n in base if n.startswith("MEAN("))
+    assert len(mean_flags) == 2 and sorted(flags_n) == mean_flags
+    assert set(train_f.feature_names) != set(train_n.feature_names)
+
+    # A flag no rule asks for is not written to the Parquet either.
+    written = [
+        c
+        for c in pl.read_parquet(train_n.storage_uri).columns
+        if c.endswith("__missing")
+    ]
+    assert written == flags_n
+
+    # The flag carries the pre-fill missingness: entity 2 has no orders, entity 1 has one.
+    flag = f"{_mean_amount_feature(base)}__missing"
+    assert _read_parquet_value(train_f.storage_uri, flag, 2) == 1
+    assert _read_parquet_value(train_f.storage_uri, flag, 1) == 0
+    # A feature with no NULL in these rows still has its flag, filled with 0.
+    age_flags = [f for f in flags_f if f.startswith("age")]
+    assert age_flags and _read_parquet_value(train_f.storage_uri, age_flags[0], 1) == 0
+
+    # Train and test share one feature list, so their models share one model group.
+    assert test_f.feature_names == train_f.feature_names
+    assert test_n.feature_names == train_n.feature_names
+
+
+def test_align_missing_flags_adds_absent_and_drops_unasked():
+    from triage.adapters.matrix import _align_missing_flags
+
+    frame = pl.DataFrame(
+        {"a": [1, 2], "a__missing": [0, 1], "b": [3, 4], "b__missing": [1, 0]}
+    )
+    out = _align_missing_flags(frame, ["a__missing", "c__missing"])
+    assert out.columns == ["a", "a__missing", "b", "c__missing"]
+    assert out.get_column("c__missing").to_list() == [0, 0]
+    assert out.get_column("a__missing").to_list() == [0, 1]

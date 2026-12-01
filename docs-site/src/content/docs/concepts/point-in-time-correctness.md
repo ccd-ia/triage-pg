@@ -97,7 +97,7 @@ a gap is itself a place leakage hides, so triage-pg splits imputation along a
 hard boundary:
 
 **Fit-free imputation** computes nothing from the data. A `zero` or `constant`
-fill, plus a `*_imp` missing-indicator flag column that lets the model see *that*
+fill, plus a `<feature>__missing` flag column that lets the model see *that*
 the value was absent, is safe anywhere and at any time — the fill for one row
 does not depend on any other row. Fit-free rules live in **featurizer**, which
 is split-blind by design and must stay that way.
@@ -125,7 +125,7 @@ A practical corollary: featurizer's own `measure_strategy=mean/median` must
 never be used on triage-pg's path — it fits over the full matrix, which is
 precisely the leak this boundary exists to prevent. triage-pg consumes
 NULL-preserving features from featurizer and applies **both** fills — the
-fit-free zero/constant + `*_imp` flag *and* the fit-based `COALESCE` — in its own
+fit-free zero/constant + `__missing` flag *and* the fit-based `COALESCE` — in its own
 adapter SQL, so the leakage boundary stays on triage-pg's side of the seam. The
 imputation policy enters the matrix's [derivation](/triage-pg/reference/configuration/)
 hash, so changing a rule rebuilds the matrix rather than silently reusing a stale

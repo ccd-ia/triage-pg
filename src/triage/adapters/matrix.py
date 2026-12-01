@@ -548,6 +548,42 @@ def _feature_columns(
     ]
 
 
+def _missing_flag_columns(
+    feature_columns: Sequence[str], policy: ImputationPolicy
+) -> list[str]:
+    """The ``__missing`` flag columns this matrix trains on, one per flagged feature (#117).
+
+    Decided by the imputation policy, never by the data: featurizer writes a flag only where a
+    column had NULLs in *this* matrix's rows, so a data-driven list would differ between splits
+    and between train and test — and the feature list enters the model-group hash.
+    """
+    suffix = _missing_suffix()
+    return [
+        f"{feature}{suffix}"
+        for feature in feature_columns
+        if policy.resolve(_metric_of(feature)).flags_missing
+    ]
+
+
+def _align_missing_flags(frame, flag_columns: Sequence[str]):
+    """Keep exactly ``flag_columns`` among the frame's ``__missing`` columns. Polars in/out.
+
+    A flag featurizer did not write (the feature had no NULL in these rows) is added as 0; a
+    flag no rule asks for (``zero_noflag``, ``null_category``, ``error``, or a dropped feature)
+    is removed, so it is not written to the Parquet either.
+    """
+    import polars as pl
+
+    suffix = _missing_suffix()
+    wanted = set(flag_columns)
+    unwanted = [c for c in frame.columns if c.endswith(suffix) and c not in wanted]
+    absent = [c for c in flag_columns if c not in frame.columns]
+    frame = frame.drop(unwanted)
+    if absent:
+        frame = frame.with_columns([pl.lit(0, dtype=pl.Int64).alias(c) for c in absent])
+    return frame
+
+
 def _numeric_dtypes():
     """The Polars numeric dtype tuple (sklearn consumes a numeric design matrix).
 
@@ -1302,6 +1338,11 @@ def _assemble(
     # count-like zero-fill — closes the recency/tenure NULL gap (ADR-0009). Leakage-safe.
     design = _apply_fit_free(design, feature_columns, imputation_policy)
     _check_no_nulls_remain(design, feature_columns, imputation_policy)
+
+    # The missing-value flags of the features whose rule asks for one become features (#117).
+    flag_columns = _missing_flag_columns(feature_columns, imputation_policy)
+    design = _align_missing_flags(design, flag_columns)
+    feature_columns = feature_columns + flag_columns
 
     # Target-history (ADR-0030): attach the reserved columns the time-series baselines read.
     # Joined AFTER feature_columns/imputation, so they are never features, never imputed, and

@@ -588,11 +588,11 @@ When a suspicious leaf appears:
 ### Data quality
 
 A data-quality reading of error trees often looks for leaves defined by `__missing`
-flags. In triage-pg no leaf can be. Featurizer writes a `<feature>__missing` flag beside every
-feature that had NULLs (88 of them in the 2016 test Matrix), but the adapter keeps the
-flags out of the model's features and out of `matrices.feature_names`, so the trees
-never see them. What the trees can show is a leaf defined by an imputed value, and
-such a leaf is easy to misread. Model 285's fn tree at 2016-10-01 has this one:
+flags. Every feature whose imputation rule flags (all rules except `zero_noflag`,
+`null_category` and `error`) has a `<feature>__missing` feature that is 1 where the value was
+imputed, so a leaf can be defined by one. The models on this page were trained before flags
+became features, so their trees show the other case: a leaf defined by an imputed value.
+Such a leaf is easy to misread. Model 285's fn tree at 2016-10-01 has this one:
 
 ```console
 $ uv run triage postmodel error-rules 285 --kind fn

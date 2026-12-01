@@ -234,7 +234,7 @@ Postgres-interval (`'6 months'`). They never share a value — keep them separat
 
 ### 2.6 Imputation split (ADR-0009)
 
-**Fit-free** imputation (zero/constant + `*_imp` flag columns) is featurizer's job —
+**Fit-free** imputation (zero/constant + `__missing` flag columns) is featurizer's job —
 `Featurizer.to_dataframe(impute=...)`. **Fit-based** imputation (mean/median/mode, fitted on
 the *training split only*) is the triage-pg adapter's job and is the leakage boundary; its
 wiring is §3. featurizer must never fit a statistic over the full matrix.
@@ -281,7 +281,7 @@ the “drop pandas as a data-movement layer” cleanup in `TODO.org`).
 ### 3.1 Decision
 
 Imputation is split along a **leakage boundary** (ADR-0009): **fit-free** rules
-(zero/constant/`null_category` + the `*_imp` flag) compute nothing from data and are safe
+(zero/constant/`null_category` + the `__missing` flag) compute nothing from data and are safe
 anywhere; **fit-based** rules (mean/median/mode) compute a statistic that must be fitted on
 the **training split only** and applied to both train and test — only triage-pg knows the
 timechop split, so fit-based imputation is the adapter's job and *is* the boundary.
@@ -307,12 +307,12 @@ fallback) plus per-feature `imputation:` blocks; precedence **feature-level > `a
 
 | Rule | Kind | Fill |
 |---|---|---|
-| `zero` | fit-free | `COALESCE(col, 0)` + `_imp` flag |
+| `zero` | fit-free | `COALESCE(col, 0)` + `__missing` flag |
 | `zero_noflag` | fit-free | `COALESCE(col, 0)`, no flag |
 | `constant` | fit-free | `COALESCE(col, value)` + flag (requires `value`) |
 | `null_category` | fit-free | categoricals: NULL → its own category (no flag) |
-| `mean` / `median` / `mode` | **fit-based** | train-split statistic, applied to train+test |
-| `binary_mode` | **fit-based** | train-split `AVG(col) > 0.5` |
+| `mean` / `median` / `mode` | **fit-based** | train-split statistic, applied to train+test, + flag |
+| `binary_mode` | **fit-based** | train-split `AVG(col) > 0.5`, + flag |
 | `error` | (no fill) | raise if any NULL remains |
 
 Rules are typed and classified by `triage.adapters.ImputationRule` /
@@ -323,8 +323,11 @@ Rules are typed and classified by `triage.adapters.ImputationRule` /
 Use only featurizer's **fit-free** behavior (count→0, measures→NULL, the missing-indicator
 flag). **Never** pass featurizer `measure_strategy="mean"/"median"`
 (`featurizer/imputation.py`): it fits the statistic over the **full** matrix → exactly the
-ADR-0009 leak. featurizer's flag column is named `<feature>__missing`; triage-pg standardizes
-on `<feature>_imp` (ADR-0009 wording) — map one to the other if featurizer's flag is ever consumed.
+ADR-0009 leak. The flag keeps featurizer's name, `<feature>__missing` (ADR-0009's `_imp` wording
+is superseded). The flag list is decided by the policy, not the data (#117): one flag for each
+feature whose rule flags, added as 0 where featurizer wrote none (it writes a flag only where
+these rows had a NULL), and featurizer flags of non-flagging rules are dropped. Train and test
+of every split therefore share one feature list, which the model-group hash requires.
 
 ### 3.4 Fit-based mechanism (the leakage boundary)
 
@@ -339,8 +342,8 @@ refit including test dates, `src/triage/component/collate/imputations.py`,
 ### 3.5 Fit-free mechanism (adapter SQL)
 
 `zero`/`constant` → `COALESCE(col, 0|value)`; `null_category` routes a categorical NULL to
-its own indicator; the flag is `CASE WHEN col IS NULL THEN 1 ELSE 0 END AS <feature>_imp`,
-computed **before** the fill; `zero_noflag` suppresses the flag; `error` emits no fill and
+its own indicator; the flag is featurizer's `<feature>__missing` (1 where the value was NULL),
+computed **before** any fill and kept as a feature (§3.3); `zero_noflag` suppresses the flag; `error` emits no fill and
 the assembly fails if a NULL survives. All of this is plain SQL over `Featurizer.query`.
 
 ### 3.6 DAG / leakage edge (ADR-0015, derivation-dag §4.5)

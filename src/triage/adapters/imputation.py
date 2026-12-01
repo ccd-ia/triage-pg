@@ -37,6 +37,11 @@ RuleType = Literal[
 # (ADR-0009). Everything else is fit-free (no leakage) except ``error`` (no fill at all).
 _FIT_BASED: frozenset[str] = frozenset({"mean", "median", "mode", "binary_mode"})
 
+# Rules whose imputed rows are marked by a ``<feature>__missing`` 0/1 column that the model
+# trains on (#117). ``zero_noflag`` exists to opt out; ``null_category`` makes the gap its own
+# category; ``error`` fills nothing.
+_FLAGGED: frozenset[str] = frozenset({"zero", "constant"}) | _FIT_BASED
+
 Kind = Literal["fit_free", "fit_based", "error"]
 
 
@@ -67,6 +72,11 @@ class ImputationRule(BaseModel):
         if self.type == "error":
             return "error"
         return "fit_based" if self.type in _FIT_BASED else "fit_free"
+
+    @property
+    def flags_missing(self) -> bool:
+        """True iff the matrix carries this feature's ``__missing`` flag as a feature (#117)."""
+        return self.type in _FLAGGED
 
     @property
     def fits_on_train(self) -> bool:
