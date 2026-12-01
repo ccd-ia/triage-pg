@@ -172,6 +172,22 @@ def _unknown_qualifier(column: str) -> str | None:
     return None
 
 
+def _split_missing_flags(
+    feature_names: Sequence[str],
+) -> tuple[dict[str, str], list[str]]:
+    """``({flag: its feature}, other columns)``; a flag whose feature is absent stays a column."""
+    from triage.adapters.matrix import _missing_suffix
+
+    suffix = _missing_suffix()
+    present = set(feature_names)
+    flags = {
+        name: name[: -len(suffix)]
+        for name in feature_names
+        if name.endswith(suffix) and name[: -len(suffix)] in present
+    }
+    return flags, [name for name in feature_names if name not in flags]
+
+
 def partition_features(
     feature_names: Sequence[str],
     entity_aliases: Sequence[str],
@@ -203,7 +219,25 @@ def partition_features(
     63-byte cap may have truncated. ``group_by='source_entity'`` ignores it: head-keeping
     truncation preserves the leading ``<alias>.`` token, so that path is immune by
     construction. Absent ⇒ every column is its own label (today's behaviour exactly).
+
+    A ``<feature>__missing`` flag (#117) joins its feature's group, so no subset trains on a
+    flag without its value or the reverse.
     """
+    flags, bases = _split_missing_flags(feature_names)
+    if flags:
+        groups = partition_features(
+            bases,
+            entity_aliases,
+            group_by=group_by,
+            definitions=definitions,
+            target_alias=target_alias,
+            labels=labels,
+            relationships=relationships,
+        )
+        group_of = {col: name for name, cols in groups.items() for col in cols}
+        for flag, base in flags.items():
+            groups[group_of[base]].append(flag)
+        return {name: sorted(cols) for name, cols in groups.items()}
     if definitions is not None:
         return _partition_explicit(feature_names, definitions, labels=labels)
     if group_by != "source_entity":

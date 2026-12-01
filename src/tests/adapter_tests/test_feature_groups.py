@@ -464,3 +464,29 @@ def test_always_naming_every_group_leaves_nothing_to_vary():
 def test_always_naming_every_group_is_fine_for_all_alone():
     subsets = mix_strategies(_THREE, ["all"], always=["a", "b", "own"])
     assert [s.label for s in subsets] == ["all"]
+
+
+def test_a_missing_flag_joins_its_features_group():
+    """A ``__missing`` flag (#117) is grouped with its feature, under both partition paths."""
+    from triage.adapters.feature_groups import partition_features
+
+    names = [
+        "age",
+        "age__missing",
+        "COUNT(orders.amount|interval=P1Y)",
+        "COUNT(orders.amount|interval=P1Y)__missing",
+    ]
+    by_entity = partition_features(
+        names, ["customers", "orders"], target_alias="customers"
+    )
+    assert by_entity == {
+        "customers": ["age", "age__missing"],
+        "orders": [
+            "COUNT(orders.amount|interval=P1Y)",
+            "COUNT(orders.amount|interval=P1Y)__missing",
+        ],
+    }
+    explicit = partition_features(
+        names, [], definitions={"demo": ["age"], "orders": ["COUNT(orders.*"]}
+    )
+    assert explicit == {"demo": by_entity["customers"], "orders": by_entity["orders"]}

@@ -452,11 +452,15 @@ imputation_config:
   must define at least one rule.
 - `type: constant` **requires** a `value`; any other type must **not** carry a
   `value`.
-- **Fit-free** rules (zero/constant/null_category + the `*_imp` flag) compute
+- **Fit-free** rules (zero/constant/null_category) compute
   nothing from the data and are safe anywhere. **Fit-based** rules
   (`mean`/`median`/`mode`/`binary_mode`) compute a statistic that is fitted on
   the *training split only* and applied to both train and test — never fit a
   statistic over the full matrix.
+- Every rule except `zero_noflag`, `null_category` and `error` adds a
+  `<feature>__missing` feature: 1 where the value was imputed, else 0. The flag
+  exists for every such feature in every Matrix of the Experiment, even when it
+  is 0 on every row, so train and test always share one feature list.
 
 ## `bias_config`
 

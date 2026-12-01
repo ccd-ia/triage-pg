@@ -67,12 +67,12 @@ Three properties of the input decide what a crosstab can tell you.
   columns and uses no zip-code or facility-type column, yet its crosstabs have
   rows for both. Several use cases below depend on this. It also means that a
   crosstab row is not evidence that the model uses the feature.
-- **No missing-value flags.** featurizer writes a `<feature>__missing` flag
-  column into the Matrix Parquet for each feature imputed by a flagging rule
-  (88 flags in the 2016 test Matrix; this Experiment imputes counts with
-  `zero_noflag`, which writes none), but `matrices.feature_names` does not
-  list the flags.
-  Models never train on them, and the crosstabs never compute them.
+- **Missing-value flags are rows too.** Every feature whose imputation rule
+  flags (`zero`, `constant`, `mean`, `median`, `mode`, `binary_mode`) has a
+  `<feature>__missing` column that is 1 where the value was imputed. The flag
+  is a feature: models train on it and the crosstabs compute it. `zero_noflag`
+  writes no flag. The Matrices on this page were built before flags became
+  features, so their crosstabs have no flag rows.
 
 The rows are read in five places:
 
