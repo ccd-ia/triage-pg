@@ -96,9 +96,9 @@ matrices are rebuilt, not reused.
 
 ---
 
-## My first run after upgrading to stored feature slices rebuilt every matrix.
+## My first run after upgrading to v1.6.6 rebuilt every matrix.
 
-From this release, triage-pg stores each date's features once and every matrix
+From v1.6.6, triage-pg stores each date's features once and every matrix
 that holds that date reads them. The matrix's identity now names those stored
 features, and triage-pg's own version is part of every artifact's identity, so
 the first run after the upgrade builds features, matrices and models again.
