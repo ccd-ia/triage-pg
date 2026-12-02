@@ -176,3 +176,12 @@ def test_retrain_and_predict_serves_a_target_history_baseline(
         ).fetchone()["output_ref"]
     columns = pl.read_parquet(uri).columns
     assert any(c.startswith(prefix) for c in columns)
+
+    # The forward build stores its date's history series like a run does (#111).
+    with engine.connection() as conn:
+        stored = conn.execute(
+            "select count(*) as n from triage.artifacts where kind = 'target_history'"
+            + " and status = 'built' and config->>'as_of_date' = %(d)s",
+            {"d": str(PREDICTION_DATE)},
+        ).fetchone()["n"]
+    assert stored == 1

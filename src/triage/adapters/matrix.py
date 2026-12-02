@@ -88,10 +88,13 @@ from triage.adapters.target_history import (
     NO_TARGET_HISTORY,
     TargetHistory,
     build_target_history_lags,
-    build_target_history_series,
     check_history_gaps,
     is_reserved_history_column,
     pivot_series_to_history_columns,
+)
+from triage.adapters.history_slices import (
+    history_slice_derivation,
+    resolve_history_slices,
 )
 from triage.adapters.feature_slices import (
     FEATURE_GROUP_KIND,
@@ -187,6 +190,8 @@ class MatrixResult:
     cat_encodings: dict[str, dict[str, int]] = field(default_factory=dict)
     # the raw target-history series' gap counts (PivotResult.summary()); empty without one.
     history_gaps: dict[str, Any] = field(default_factory=dict)
+    # one history slice per as_of_date, in date order; empty without a history_query.
+    history_slice_artifact_ids: tuple[str, ...] = ()
 
 
 def _reconstruct_derivation(
@@ -976,6 +981,20 @@ def build_matrix(
         for d in sorted(set(as_of_dates))
     }
     slice_ids = tuple(deriv.id for deriv in slice_derivs.values())
+    # ---- history slices: the target-history series, one per as_of_date, with the same
+    # grid-independent identity (see history_slices). None without a history_query, so such
+    # a matrix keeps exactly the parents and the id it had before history slices existed.
+    history_derivs = (
+        {
+            d: history_slice_derivation(
+                target_history.history_query, cohort_config, d, source_pins
+            )
+            for d in sorted(set(as_of_dates))
+        }
+        if target_history.history_query
+        else {}
+    )
+    history_ids = tuple(deriv.id for deriv in history_derivs.values())
 
     # ---- matrix node: temporal + featurizer config + imputation policy + kind + timespan
     # + this matrix's own as_of_dates + lookback. The split's as_of_dates and lookback
@@ -1003,7 +1022,12 @@ def build_matrix(
     # only when set: a matrix built without it hashes exactly as it did before the key existed.
     if missing_label_fill is not None:
         matrix_config["missing_label_fill"] = missing_label_fill
-    matrix_parent_derivs = [*slice_derivs.values(), cohort_deriv, labels_deriv]
+    matrix_parent_derivs = [
+        *slice_derivs.values(),
+        *history_derivs.values(),
+        cohort_deriv,
+        labels_deriv,
+    ]
     if train_matrix_artifact_id is not None:
         matrix_parent_derivs.append(
             _reconstruct_derivation(db_engine, train_matrix_artifact_id, "train matrix")
@@ -1043,10 +1067,11 @@ def build_matrix(
             f"Matrix {matrix_derivation.id[:12]}… ({matrix_kind}) already built — reusing"
         )
         # A live matrix keeps its slices reachable, even when their files were collected.
-        record_use(db_engine, run_id, [*slice_ids, matrix_derivation.id])
+        record_use(db_engine, run_id, [*slice_ids, *history_ids, matrix_derivation.id])
         return MatrixResult(
             matrix_artifact_id=matrix_derivation.id,
             feature_slice_artifact_ids=slice_ids,
+            history_slice_artifact_ids=history_ids,
             storage_uri=existing["storage_uri"],
             num_entities=existing["num_entities"],
             num_features=existing["num_features"],
@@ -1058,8 +1083,18 @@ def build_matrix(
         )
 
     # The target-history gap check runs first, so a config with gaps fails before featurizer.
+    # Its history slices are read or built here, before the matrix row lists them.
     history_pivot = _target_history_pivot(
-        db_engine, target_history, as_of_dates, cohort_artifact_id
+        db_engine,
+        run_id,
+        target_history,
+        history_derivs,
+        cohort_config=cohort_config,
+        cohort_artifact_id=cohort_artifact_id,
+        source_pins=source_pins,
+        storage=storage,
+        storage_root=storage_root,
+        policy=policy,
     )
     # Slices are read or built before the matrix row exists: a parent row must exist before
     # the matrix lists it. A slice failure marks only the slice rows this run owned 'failed'.
@@ -1089,6 +1124,7 @@ def build_matrix(
         run_id=run_id,
         parents=[
             *slice_ids,
+            *history_ids,
             cohort_artifact_id,
             labels_artifact_id,
             *([train_matrix_artifact_id] if train_matrix_artifact_id else []),
@@ -1134,7 +1170,7 @@ def build_matrix(
         mark_failed(db_engine, matrix_derivation.id, kind=MATRIX_KIND, run_id=run_id)
         raise
 
-    record_use(db_engine, run_id, [*slice_ids, matrix_derivation.id])
+    record_use(db_engine, run_id, [*slice_ids, *history_ids, matrix_derivation.id])
     logger.info(
         f"Built {matrix_kind} matrix {matrix_derivation.id[:12]}… —"
         + f" {result.num_entities} rows × {result.num_features} features -> {result.storage_uri}"
@@ -1142,6 +1178,7 @@ def build_matrix(
     return MatrixResult(
         matrix_artifact_id=matrix_derivation.id,
         feature_slice_artifact_ids=slice_ids,
+        history_slice_artifact_ids=history_ids,
         storage_uri=result.storage_uri,
         num_entities=result.num_entities,
         num_features=result.num_features,
@@ -1155,16 +1192,24 @@ def build_matrix(
 
 def _target_history_pivot(
     db_engine: DictRowPool,
+    run_id: str,
     target_history: TargetHistory,
-    as_of_dates: Sequence[date],
+    history_derivs: Mapping[date, Derivation],
+    *,
+    cohort_config: Mapping[str, Any],
     cohort_artifact_id: str,
+    source_pins: Mapping[str, str | None] | None,
+    storage: StorageAdapter,
+    storage_root: str,
+    policy: str,
 ):
     """Place and gap-check the raw target-history series, before any feature is computed.
 
     A config whose history has gaps then fails before featurizer runs and long before any
-    model is fitted. The series is restricted to the cohort's pairs, like the features: an
-    entity outside the cohort never reaches the matrix, so its gaps must not fail the build
-    (#108). ``None`` without a ``history_query``.
+    model is fitted. The series is read from the matrix's history slices, built where
+    missing (#111). It is restricted to the cohort's pairs, like the features: an entity
+    outside the cohort never reaches the matrix, so its gaps must not fail the build (#108).
+    ``None`` without a ``history_query``.
     """
     if not target_history.history_query:
         return None
@@ -1173,12 +1218,18 @@ def _target_history_pivot(
             "a history_query needs history_period (for example '1 month') to place the"
             + " series on the calendar"
         )
-    series = build_target_history_series(
+    series = resolve_history_slices(
         db_engine,
-        target_history.history_query,
-        as_of_dates,
+        run_id,
+        history_derivs,
+        history_query=target_history.history_query,
+        cohort_config=cohort_config,
         cohort_artifact_id=cohort_artifact_id,
-    )
+        source_pins=source_pins,
+        storage=storage,
+        storage_root=storage_root,
+        policy=policy,
+    ).frame
     history_pivot = pivot_series_to_history_columns(
         series,
         target_history.series_width,
