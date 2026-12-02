@@ -48,6 +48,17 @@ the features computed from the old data. A source with no version is never
 trusted across runs: its features are reused only within the run that
 computed them.
 
+The target history follows the same rules. When `target_history` sets a
+`history_query`, triage-pg runs that query once for each `as_of_date` and
+stores the result as one Parquet file under `<storage root>/target_history/`.
+Every matrix that holds the date reads the file, across splits, Runs and
+Experiments, for as long as the history query, the cohort query and the
+source versions match. A change to `history_period`, `history_series_width`
+or `fill_missing_periods` reuses the stored history, because those settings
+only place it on the calendar inside each matrix. `triage gc` removes the
+history files no live matrix uses, and the `version_label` rule above applies
+to corrected data.
+
 ---
 
 ## My precision@k does not match DSSG triage's.

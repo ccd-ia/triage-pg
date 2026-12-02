@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-11-14
+- Status update (2026-12-02, #111): the raw series of each as_of_date is now stored once as a `target_history` artifact and read by every matrix that holds the date (ADR-0015's 2026-12-02 note). The placement described here is unchanged: it runs per matrix over the stored series, so `history_period`, `history_series_width` and `fill_missing_periods` do not enter the stored series' identity.
 - Deciders: Adolfo De Unánue
 
 ## Context

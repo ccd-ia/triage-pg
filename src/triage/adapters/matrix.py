@@ -51,21 +51,26 @@ no statistic, so they are applied identically on train and test (leakage-safe).
 
 Lifecycle (mirrors :mod:`triage.adapters.cohort` / :mod:`~.labels`)
 -------------------------------------------------------------------
-Two kinds of artifact node take part in a matrix build:
+Three kinds of artifact node take part in a matrix build:
 
 * one ``feature_group`` node per ``as_of_date`` — a stored feature slice
   (:mod:`triage.adapters.feature_slices`). Its identity is the featurizer config, the cohort
   config without its date list, the date, the source pins and
   ``engine_versions_for('feature_group')`` (which adds featurizer). It has no input edge.
   Slices that exist are read; the missing ones are computed in one featurizer call;
+* with a ``history_query``, one ``target_history`` node per ``as_of_date`` — a stored
+  history slice (:mod:`triage.adapters.history_slices`), identity over the history query, the
+  cohort config without its date list, the date and the source pins. No input edge either.
+  Missing dates run the query one date at a time;
 * a ``matrix`` node — identity over ``{temporal_config.canonical(), featurizer config,
   imputation_policy.canonical(), matrix_kind, label_timespan, as_of_dates, lookback}``,
-  parents ``[slices…, cohort, labels]`` (+ the train matrix for a test matrix),
-  ``engine_versions_for('matrix')`` (triage-pg only).
+  parents ``[feature slices…, history slices…, cohort, labels]`` (+ the train matrix for a
+  test matrix), ``engine_versions_for('matrix')`` (triage-pg only).
   ``matrices.matrix_uuid = as_uuid(matrix artifact_id)`` (ADR-0015).
 
 The matrix: ``derive`` → reuse when built and its Parquet exists (``record_use`` on hit,
-slices included) → target-history gap check → resolve slices → ``begin_artifact`` →
+slices included) → resolve history slices and run the target-history gap check → resolve
+feature slices → ``begin_artifact`` →
 assemble → ``mark_built`` → ``record_use``, with ``mark_failed`` + re-raise on any error.
 The written rows are sorted by ``(as_of_date, entity_id)``, so the bytes do not depend on
 which slices were reused.
