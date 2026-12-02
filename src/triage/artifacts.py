@@ -423,7 +423,7 @@ def collect(pool: DictRowPool, artifact_ids: Sequence[str]) -> list[dict[str, An
     collected artifact transparently rebuilds on its next cache miss.
 
     cohort/labels date-slices are deleted here. File-backed outputs (matrices,
-    models, feature slices) are returned as ``{artifact_id, kind, output_ref}``
+    models, feature slices, history slices) are returned as ``{artifact_id, kind, output_ref}``
     for the caller to delete through the storage layer — their rows are still
     marked 'collected' first, which is safe: a leftover file is overwritten on
     rebuild, never served stale.

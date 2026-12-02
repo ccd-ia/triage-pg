@@ -71,12 +71,12 @@ function plannedFor(kind: StageKind, plan: TemporalPlan | null): number {
  * stage with N>0 and N>=M (when M known) is done; otherwise todo.
  */
 /** Stage → the run_progress artifact kind(s) that feed it. run_progress emits the SINGULAR
- *  artifact kinds (matrix/model/feature_group); the pipeline stages are plural — without this
+ *  artifact kinds (matrix/model/feature_group/target_history); the pipeline stages are plural — without this
  *  mapping `matrices`/`models` never matched and a completed run showed them as TODO. */
 const STAGE_PROGRESS_KINDS: Record<StageKind, string[]> = {
   cohort: ['cohort'],
   labels: ['labels'],
-  matrices: ['matrix', 'feature_group'],
+  matrices: ['matrix', 'feature_group', 'target_history'],
   models: ['model'],
   evaluate: ['evaluation', 'evaluate'],
 }
