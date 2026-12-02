@@ -32,7 +32,7 @@ matrix's rows, exactly as when featurizer ran over all of the matrix's dates at 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -58,9 +58,11 @@ logger = get_logger(__name__)
 
 __all__ = [
     "FEATURE_GROUP_KIND",
+    "DateArtifacts",
     "SliceSet",
     "featurizer_identity",
     "featurizer_only",
+    "resolve_date_artifacts",
     "resolve_slices",
     "reusable_output",
     "slice_derivation",
@@ -70,8 +72,8 @@ FEATURE_GROUP_KIND = "feature_group"
 
 _AS_OF_COL = "as_of_date"
 
-# Runs already told that unpinned sources limit feature reuse to the run itself.
-_VOLATILE_NOTICE_RUNS: set[str] = set()
+# (kind, run) pairs already told that unpinned sources limit reuse to the run itself.
+_VOLATILE_NOTICE_RUNS: set[tuple[str, str]] = set()
 
 
 def featurizer_only(feature_config: Mapping[str, Any]) -> dict[str, Any]:
@@ -221,6 +223,147 @@ def _concat_strict(
     return pa.concat_tables(tables)
 
 
+@dataclass(frozen=True)
+class DateArtifacts:
+    """What :func:`resolve_date_artifacts` returns: one table per date, in date order."""
+
+    dates: tuple[date, ...]
+    ids: tuple[str, ...]
+    tables: tuple[pa.Table, ...]
+    owned: tuple[date, ...]
+    n_hit: int
+    n_built: int
+
+
+def resolve_date_artifacts(
+    db_engine: DictRowPool,
+    run_id: str,
+    derivs: Mapping[date, Derivation],
+    *,
+    kind: str,
+    subdir: str,
+    what: str,
+    config_of: Callable[[date], Mapping[str, Any]],
+    build: Callable[[Sequence[date]], Iterable[tuple[date, pa.Table]]],
+    source_pins: Mapping[str, str | None] | None,
+    storage: StorageAdapter,
+    storage_root: str,
+    volatile_notice: str,
+    policy: str = "exact",
+) -> DateArtifacts:
+    """Read the per-date artifacts of ``derivs`` that exist; build and store the rest.
+
+    The kind-agnostic core of feature slices and history slices. For each date it reuses a
+    built artifact whose file exists, else claims the row (:func:`begin_slice`, which never
+    demotes a row another run has built). ``build(owned)`` then yields ``(date, table)`` for
+    the dates this call owns, each exactly once and in any grouping: featurizer computes all
+    of them in one call, the history query one date at a time. Each table is written to
+    ``<storage_root>/<subdir>/<uuid>.parquet`` and marked built as it arrives, so a failure
+    keeps the dates already finished; the owned dates not yet written are marked failed and
+    the error propagates.
+    """
+    dates = sorted(derivs)
+    hits: dict[date, str] = {}
+    stale: set[date] = set()
+    for d in dates:
+        deriv = derivs[d]
+        row = reusable_output(
+            db_engine,
+            deriv,
+            storage,
+            run_id=run_id,
+            policy=policy,
+            uri_of=lambda r: r.get("output_ref"),
+            what=what,
+        )
+        if row is not None:
+            hits[d] = row["output_ref"]
+            continue
+        existing = get_artifact(db_engine, deriv.id)
+        if existing is not None and existing["status"] == "built":
+            stale.add(d)  # built, but its file is gone (or volatile from another run)
+        notice_key = (kind, str(run_id))
+        if not deriv.cacheable and notice_key not in _VOLATILE_NOTICE_RUNS:
+            _VOLATILE_NOTICE_RUNS.add(notice_key)
+            logger.info(volatile_notice)
+
+    owned: list[date] = []
+    for d in dates:
+        if d in hits:
+            continue
+        if begin_slice(
+            db_engine,
+            derivs[d],
+            config=config_of(d),
+            source_pins=source_pins,
+            engine_versions=engine_versions_for(kind),
+            run_id=run_id,
+            reclaim_built=d in stale,
+            kind=kind,
+        ):
+            owned.append(d)
+        else:  # another run built it meanwhile
+            row = get_artifact(db_engine, derivs[d].id)
+            assert row is not None
+            hits[d] = row["output_ref"]
+
+    fresh: dict[date, pa.Table] = {}
+    if owned:
+        owned_set = set(owned)
+        try:
+            for d, table in build(owned):
+                if d not in owned_set or d in fresh:
+                    raise AssertionError(
+                        f"{what} build yielded {d.isoformat()}, which this call does not"
+                        + " own or has already written"
+                    )
+                uri = storage.join(
+                    storage_root, subdir, f"{as_uuid(derivs[d].id)}.parquet"
+                )
+                write_arrow(storage, uri, table)
+                mark_built(
+                    db_engine, derivs[d].id, output_ref=uri, kind=kind, run_id=run_id
+                )
+                fresh[d] = table
+            missing = [d.isoformat() for d in owned if d not in fresh]
+            if missing:
+                raise AssertionError(
+                    f"{what} build yielded no table for {', '.join(missing)}"
+                )
+        except Exception as exc:
+            for d in owned:
+                if d in fresh:
+                    continue
+                try:
+                    if not mark_failed_if_owner(
+                        db_engine, derivs[d].id, run_id, kind=kind
+                    ):
+                        logger.warning(
+                            f"{what} {derivs[d].id[:12]}… is no longer this run's;"
+                            + " left as is"
+                        )
+                except Exception as cleanup:  # noqa: BLE001 — attached, never swallowed
+                    exc.add_note(
+                        f"marking {what.lower()} {derivs[d].id[:12]}… failed also raised:"
+                        + f" {cleanup!r}"
+                    )
+            raise
+
+    tables = tuple(
+        fresh[d] if d in fresh else read_arrow(storage, hits[d]) for d in dates
+    )
+    ids = tuple(derivs[d].id for d in dates)
+    record_use(db_engine, run_id, list(ids))
+    return DateArtifacts(
+        dates=tuple(dates),
+        ids=ids,
+        tables=tables,
+        owned=tuple(owned),
+        n_hit=len(dates) - len(fresh),
+        n_built=len(fresh),
+    )
+
+
 def resolve_slices(
     db_engine: DictRowPool,
     run_id: str,
@@ -247,109 +390,46 @@ def resolve_slices(
     ``target_id_of(config)`` names the target id when every slice hits and featurizer does
     not run. Both come from the matrix adapter, which owns the featurizer seam.
     """
-    dates = sorted(derivs)
-    hits: dict[date, str] = {}
-    stale: set[date] = set()
-    for d in dates:
-        deriv = derivs[d]
-        row = reusable_output(
-            db_engine,
-            deriv,
-            storage,
-            run_id=run_id,
-            policy=policy,
-            uri_of=lambda r: r.get("output_ref"),
-            what="Feature slice",
-        )
-        if row is not None:
-            hits[d] = row["output_ref"]
-            continue
-        existing = get_artifact(db_engine, deriv.id)
-        if existing is not None and existing["status"] == "built":
-            stale.add(d)  # built, but its file is gone (or volatile from another run)
-        if not deriv.cacheable and str(run_id) not in _VOLATILE_NOTICE_RUNS:
-            _VOLATILE_NOTICE_RUNS.add(str(run_id))
-            logger.info(
-                "Unpinned sources: stored features are reused only within this run"
-            )
-
-    owned: list[date] = []
-    for d in dates:
-        if d in hits:
-            continue
-        config = slice_config(featurizer_config, cohort_config, d)
-        if begin_slice(
-            db_engine,
-            derivs[d],
-            config=config,
-            source_pins=source_pins,
-            engine_versions=engine_versions_for(FEATURE_GROUP_KIND),
-            run_id=run_id,
-            reclaim_built=d in stale,
-        ):
-            owned.append(d)
-        else:  # another run built it meanwhile
-            row = get_artifact(db_engine, derivs[d].id)
-            assert row is not None
-            hits[d] = row["output_ref"]
-
-    fresh: dict[date, pa.Table] = {}
     target_id_col: str | None = None
     n_pairs = 0
-    if owned:
-        try:
-            raw, target_id_col = run_featurizer(
-                db_engine, featurizer_config, owned, cohort_artifact_id, impute=False
-            )
-            n_pairs = raw.num_rows
-            raw = raw.sort_by([(_AS_OF_COL, "ascending"), (target_id_col, "ascending")])
-            for d, start, length in _date_ranges(raw, owned):
-                part = raw.slice(start, length)
-                uri = storage.join(
-                    storage_root, "features", f"{as_uuid(derivs[d].id)}.parquet"
-                )
-                write_arrow(storage, uri, part)
-                mark_built(
-                    db_engine,
-                    derivs[d].id,
-                    output_ref=uri,
-                    kind=FEATURE_GROUP_KIND,
-                    run_id=run_id,
-                )
-                fresh[d] = part
-        except Exception as exc:
-            for d in owned:
-                if d in fresh:
-                    continue
-                try:
-                    if not mark_failed_if_owner(
-                        db_engine, derivs[d].id, run_id, kind=FEATURE_GROUP_KIND
-                    ):
-                        logger.warning(
-                            f"Feature slice {derivs[d].id[:12]}… is no longer this run's;"
-                            + " left as is"
-                        )
-                except Exception as cleanup:  # noqa: BLE001 — attached, never swallowed
-                    exc.add_note(
-                        f"marking feature slice {derivs[d].id[:12]}… failed also raised:"
-                        + f" {cleanup!r}"
-                    )
-            raise
 
+    def build(owned: Sequence[date]) -> Iterator[tuple[date, pa.Table]]:
+        nonlocal target_id_col, n_pairs
+        raw, target_id_col = run_featurizer(
+            db_engine, featurizer_config, list(owned), cohort_artifact_id, impute=False
+        )
+        n_pairs = raw.num_rows
+        raw = raw.sort_by([(_AS_OF_COL, "ascending"), (target_id_col, "ascending")])
+        for d, start, length in _date_ranges(raw, owned):
+            yield d, raw.slice(start, length)
+
+    resolved = resolve_date_artifacts(
+        db_engine,
+        run_id,
+        derivs,
+        kind=FEATURE_GROUP_KIND,
+        subdir="features",
+        what="Feature slice",
+        config_of=lambda d: slice_config(featurizer_config, cohort_config, d),
+        build=build,
+        source_pins=source_pins,
+        storage=storage,
+        storage_root=storage_root,
+        volatile_notice="Unpinned sources: stored features are reused only within this run",
+        policy=policy,
+    )
     if target_id_col is None:
         target_id_col = target_id_of(featurizer_config)
-    tables = [fresh[d] if d in fresh else read_arrow(storage, hits[d]) for d in dates]
-    ids = [derivs[d].id for d in dates]
-    table = _concat_strict(tables, ids, dates)
-    record_use(db_engine, run_id, ids)
+    table = _concat_strict(resolved.tables, resolved.ids, resolved.dates)
     logger.info(
-        f"{len(dates)} feature slices: {len(dates) - len(fresh)} reused, {len(fresh)} built"
-        + f" (featurizer over {len(owned)} dates, {n_pairs} pairs)"
+        f"{len(resolved.dates)} feature slices: {resolved.n_hit} reused,"
+        + f" {resolved.n_built} built"
+        + f" (featurizer over {len(resolved.owned)} dates, {n_pairs} pairs)"
     )
     return SliceSet(
-        ids=tuple(ids),
+        ids=resolved.ids,
         table=table,
         target_id_col=target_id_col,
-        n_hit=len(dates) - len(fresh),
-        n_built=len(fresh),
+        n_hit=resolved.n_hit,
+        n_built=resolved.n_built,
     )
