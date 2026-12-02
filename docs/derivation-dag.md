@@ -119,6 +119,7 @@ What gets an artifact node, layer by layer:
 | Cohort | (cohort config, union of split dates) | rows of `triage.cohorts` |
 | Labels | (label config, union of split dates, label_timespans) | rows of `triage.labels` |
 | Features | (featurizer config, cohort query, as_of_date) | one Parquet feature slice under `<storage_root>/features/` |
+| Target history | (history query, cohort query, as_of_date) | one Parquet history slice under `<storage_root>/target_history/` |
 | Matrix | one per split-side (train / test) | one Parquet file |
 | Model | (class, hyperparameters, seed) × train matrix | one model artifact |
 
@@ -149,6 +150,22 @@ and runs featurizer once over the cohort pairs of the missing dates. Slices
 hold featurizer's raw output; its fit-free pass runs over the matrix's
 concatenated slices at assembly. Feature groups (§4.2) select columns at model
 time and do not enter slice identity.
+
+**Target history (2026-12-02, #111).** The calendar target-history series is
+the second per-date kind, `target_history`, stored by
+`adapters/history_slices.py` on the same claim/reuse/failure core
+(`feature_slices.resolve_date_artifacts`). A history slice's identity is the
+`history_query` text, the cohort config without its date list, the
+as_of_date, the source pins and the triage-pg version. The invariant: the
+series at date `d` depends only on the history query, the cohort query, `d`
+and the source pins, because the query is rendered at `d` and restricted to
+the cohort's entities at `d`. `history_period`, `history_series_width` and
+`fill_missing_periods` act in the per-matrix pivot and stay out of it, as do
+the labels and the grid; the windowed-label lags are not stored. History
+slices are built and marked one date at a time, so a failure keeps the dates
+already finished. Like a feature slice, a history slice has no cohort edge. A
+matrix with a `history_query` lists one history slice per date as a parent; a
+matrix without one keeps the parents it had before.
 
 ### 4.2 Feature groups are an adapter concept
 
@@ -209,6 +226,11 @@ edges — DDL in schema-design.md §4.8, operations in `src/triage/artifacts.py`
 (lookup/cache-hit, begin/mark-built/mark-failed, recursive-CTE closure and
 dependents queries).
 
+Per-date outputs are files on the storage adapter, beside the matrices: feature
+slices under `<storage_root>/features/` and history slices under
+`<storage_root>/target_history/`, each named by the uuid of its artifact id.
+`collect()` returns them for deletion through the storage layer.
+
 ## 5. RESOLVED — Engine versions (2026-06-11, ADR-0016)
 
 ### 5.1 The compiler-vs-runtime criterion
@@ -237,6 +259,7 @@ minors (a load-time concern, not build identity). These are recorded at the
 |---|---|
 | cohort / labels | triage-pg |
 | feature_group | triage-pg + featurizer |
+| target_history | triage-pg |
 | matrix | triage-pg |
 | model | triage-pg + the estimator's distribution (e.g. scikit-learn) |
 
