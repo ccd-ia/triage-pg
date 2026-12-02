@@ -12,7 +12,7 @@ triage-pg builds end-to-end early-warning and resource-prioritization models —
 
 > **Status: `v1.6.6` released.** The full pipeline runs end-to-end on three real tutorial datasets across all four problem types (including survival) — each with baseline floors — plus in-PG evaluation, fairness auditing, audition, postmodeling diagnostics, a read dashboard + write webapp, and production monitoring. The cloud profile (RDS + S3 + AWS Batch) is live-validated: a full Batch E2E gated the `v1.0.0` release. The accepted architecture decisions are audited against the code in [`docs/adr-conformance.md`](docs/adr-conformance.md).
 
-**New here?** Start at the [docs site](https://ccd-ia.github.io/triage-pg/) — or jump straight to the [onboarding one-pager](https://ccd-ia.github.io/triage-pg/onboarding.html) · **Coming from DSSG triage?** The [honest side-by-side](https://ccd-ia.github.io/triage-pg/triage-pg-vs-dssg-triage.html). (Sources live in the repo under [`docs/`](docs/).)
+**New here?** Start at the [docs site](https://ccd-ia.github.io/triage-pg/) — or jump straight to the [onboarding one-pager](https://ccd-ia.github.io/triage-pg/onboarding/) · **Coming from DSSG triage?** The [honest side-by-side](https://ccd-ia.github.io/triage-pg/triage-pg-vs-dssg-triage.html). (Sources live in the repo under [`docs/`](docs/).)
 
 ## The pipeline
 

@@ -1,6 +1,6 @@
 /*
  * triage-pg house identity for Starlight — the teal (#0f766e) accent shared by
- * onboarding.html, the plan specs, and the dashboard. Only accent tokens are
+ * the DSSG comparison page, the plan specs, and the dashboard. Only accent tokens are
  * overridden; Starlight's gray ramps stay stock so dark mode keeps its contrast.
  */
 :root {

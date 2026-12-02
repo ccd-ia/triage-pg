@@ -195,6 +195,6 @@ here:
 
 - [`docs/quickstart.md`](https://github.com/ccd-ia/triage-pg/blob/main/docs/quickstart.md)
   §"your own data" — pointing triage-pg at your own PostgreSQL;
-- the [onboarding one-pager](https://ccd-ia.github.io/triage-pg/onboarding.html)
+- the [onboarding one-pager](/triage-pg/onboarding/)
   as the map of everything else;
 - `just donors-down` when done.
