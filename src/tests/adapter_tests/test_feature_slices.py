@@ -515,3 +515,28 @@ def test_unpinned_source_reuses_within_the_run_only(
             engine, run_id, cohort_id, cohort_cfg, DATES[:2], storage, root, pins=pins
         )
     assert calls.dates == [DATES[:2], DATES[:2]]  # once in run 1, again in run 2
+
+
+def test_begin_slice_claims_a_row_of_the_given_kind(db_pool_greenfield):
+    """The slice core serves a second kind: history slices claim ``target_history`` rows."""
+    engine = db_pool_greenfield
+    run_id = _new_run(engine)
+    with engine.connection() as conn:
+        kinds = conn.execute(
+            "select unnest(enum_range(null::triage.artifact_kind))::text as k"
+        ).fetchall()
+    assert "target_history" in [r["k"] for r in kinds]
+
+    deriv = slice_derivation(_featurizer_config(), {"query": "x"}, DATES[0], PINS)
+    assert begin_slice(
+        engine,
+        deriv,
+        config={"as_of_date": DATES[0].isoformat()},
+        source_pins=PINS,
+        engine_versions={},
+        run_id=run_id,
+        kind="target_history",
+    )
+    row = get_artifact(engine, deriv.id)
+    assert row is not None
+    assert (row["kind"], row["status"]) == ("target_history", "building")

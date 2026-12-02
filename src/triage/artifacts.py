@@ -203,8 +203,12 @@ def begin_slice(
     engine_versions: Mapping[str, str] | None,
     run_id: str,
     reclaim_built: bool = False,
+    kind: str = "feature_group",
 ) -> bool:
-    """Claim a feature slice for building; ``False`` when another run already built it.
+    """Claim a per-date slice for building; ``False`` when another run already built it.
+
+    ``kind`` is ``feature_group`` for a feature slice and ``target_history`` for a history
+    slice.
 
     Unlike :func:`begin_artifact`, this never demotes a row another run has built: two runs
     sharing a slice would otherwise flip each other's finished work back to 'building'. A
@@ -218,7 +222,7 @@ def begin_slice(
                 insert into triage.artifacts
                     (artifact_id, logical_id, kind, cacheable, config,
                      source_pins, engine_versions, built_by_run, status)
-                values (%(id)s, %(logical_id)s, 'feature_group', %(cacheable)s,
+                values (%(id)s, %(logical_id)s, %(kind)s, %(cacheable)s,
                         cast(%(config)s as jsonb), cast(%(pins)s as jsonb),
                         cast(%(versions)s as jsonb), %(run_id)s, 'building')
                 on conflict (artifact_id) do update
@@ -241,10 +245,11 @@ def begin_slice(
                 "versions": canonical_json(dict(engine_versions or {})),
                 "run_id": run_id,
                 "reclaim": reclaim_built,
+                "kind": kind,
             },
         ).fetchone()
         if row is not None:
-            _notify_run_progress(conn, run_id, "feature_group", "building")
+            _notify_run_progress(conn, run_id, kind, "building")
     return row is not None
 
 
