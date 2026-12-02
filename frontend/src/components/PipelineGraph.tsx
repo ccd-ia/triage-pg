@@ -19,7 +19,7 @@ const NODE_Y = 70
 const STAGE_KINDS: Record<StageKind, string[]> = {
   cohort: ['cohort'],
   labels: ['labels'],
-  matrices: ['matrix', 'feature_group'],
+  matrices: ['matrix', 'feature_group', 'target_history'],
   models: ['model'],
   evaluate: [],
 }

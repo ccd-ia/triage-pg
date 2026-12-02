@@ -110,8 +110,9 @@ def parents_of(db_engine: DictRowPool, artifact_id: str) -> dict[str, str]:
     """The DAG parents of an artifact, as ``{kind: parent_artifact_id}``.
 
     A train matrix's parents are its feature slices (one ``feature_group`` per date), its
-    cohort and its labels. Returns the last parent per kind: callers read only the cohort and
-    the labels, of which a matrix has exactly one each.
+    history slices when its target history has a ``history_query`` (one ``target_history``
+    per date), its cohort and its labels. Returns the last parent per kind: callers read only
+    the cohort and the labels, of which a matrix has exactly one each.
     """
     with db_engine.connection() as conn:
         rows = conn.execute(

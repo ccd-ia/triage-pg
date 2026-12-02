@@ -347,12 +347,12 @@ def test_archive_is_idempotent_and_fails_on_unknown(triage_db):
 # ------------------------------------------------------------------ feature slices (#105)
 
 
-def _slice(pool, run_id, tag: str, tmp_path):
-    """A built feature slice: no input edges, a real file under features/."""
+def _slice(pool, run_id, tag: str, tmp_path, kind="feature_group", subdir="features"):
+    """A built per-date slice: no input edges, a real file under ``subdir``."""
     from triage.artifacts import begin_slice
 
-    deriv = derive("feature_group", {"slice": tag}, source_pins=PINS)
-    path = tmp_path / "features" / f"{tag}.parquet"
+    deriv = derive(kind, {"slice": tag}, source_pins=PINS)
+    path = tmp_path / subdir / f"{tag}.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"slice")
     assert begin_slice(
@@ -362,6 +362,7 @@ def _slice(pool, run_id, tag: str, tmp_path):
         source_pins=PINS,
         engine_versions={},
         run_id=run_id,
+        kind=kind,
     )
     mark_built(pool, deriv.id, output_ref=str(path))
     return deriv
@@ -382,7 +383,15 @@ def _matrix_over(pool, run_id, tag, parents):
     return deriv
 
 
-def test_slices_of_a_live_matrix_stay_and_go_with_it(triage_db, tmp_path):
+# Feature slices (#105) and history slices (#111) share one shape: file-backed, no edges.
+SLICE_KINDS = pytest.mark.parametrize(
+    ("kind", "subdir"),
+    [("feature_group", "features"), ("target_history", "target_history")],
+)
+
+
+@SLICE_KINDS
+def test_slices_of_a_live_matrix_stay_and_go_with_it(triage_db, tmp_path, kind, subdir):
     exp_a = make_experiment(triage_db, "exp-a")
     exp_b = make_experiment(triage_db, "exp-b")
     run_a, run_b = make_run(triage_db, exp_a), make_run(triage_db, exp_b)
@@ -394,8 +403,8 @@ def test_slices_of_a_live_matrix_stay_and_go_with_it(triage_db, tmp_path):
     cohort_b = build(
         triage_db, derive("cohort", {"grid": "b"}, source_pins=PINS), "cohort", {}
     )
-    only_a = _slice(triage_db, run_a, "2014-01-01", tmp_path)
-    shared = _slice(triage_db, run_a, "2014-02-01", tmp_path)
+    only_a = _slice(triage_db, run_a, "2014-01-01", tmp_path, kind, subdir)
+    shared = _slice(triage_db, run_a, "2014-02-01", tmp_path, kind, subdir)
     matrix_a = _matrix_over(triage_db, run_a, "a", [only_a, shared, cohort_a])
     matrix_b = _matrix_over(triage_db, run_b, "b", [shared, cohort_b])
     record_use(triage_db, run_a, [cohort_a.id, only_a.id, shared.id, matrix_a.id])
@@ -410,11 +419,11 @@ def test_slices_of_a_live_matrix_stay_and_go_with_it(triage_db, tmp_path):
     assert dead == {cohort_a.id, only_a.id, matrix_a.id}
 
     external = collect(triage_db, sorted(dead))
-    slice_items = [item for item in external if item["kind"] == "feature_group"]
-    only_a_file = str(tmp_path / "features" / "2014-01-01.parquet")
+    slice_items = [item for item in external if item["kind"] == kind]
+    only_a_file = str(tmp_path / subdir / "2014-01-01.parquet")
     assert [item["output_ref"] for item in slice_items] == [only_a_file]
     assert delete_outputs(None, slice_items)["deleted"] == [only_a_file]
-    assert (tmp_path / "features" / "2014-02-01.parquet").exists()
+    assert (tmp_path / subdir / "2014-02-01.parquet").exists()
 
     assert set(purge(triage_db)) == dead
     shared_row = get_artifact(triage_db, shared.id)

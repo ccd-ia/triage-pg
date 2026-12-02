@@ -3,7 +3,7 @@
 Before, a matrix's feature parent was one virtual ``feature_group`` row (sentinel
 ``output_ref``, a cohort edge, no file). After, it is one stored slice per date. Lineage, the
 derivation-graph endpoint, GC collect, purge and a scoped reset must handle both in one
-database.
+database. The same holds for history matrices before and after history slices (#111).
 """
 
 from __future__ import annotations
@@ -201,3 +201,98 @@ def test_model_lineage_over_old_and_new_matrices(db_pool_greenfield, tmp_path):
     assert old.cohort_config == new.cohort_config
     assert old.label_config == new.label_config
     assert old.fit_feature_list == new.fit_feature_list
+
+
+def _pre_111_history_matrix(engine, run_id, cohort, labels, new, tmp_path) -> str:
+    """A history matrix built before #111: its feature slices, no history parents."""
+    matrix = derive("matrix", {"pre-111": True}, source_pins=PINS)
+    path = tmp_path / "pre111.parquet"
+    path.write_bytes(b"m")
+    begin_artifact(
+        engine,
+        matrix,
+        "matrix",
+        {"pre-111": True, "feature_group": {}, "history_layout": "calendar"},
+        source_pins=PINS,
+        run_id=run_id,
+        parents=[*new.feature_slice_artifact_ids, cohort, labels],
+    )
+    mark_built(engine, matrix.id, output_ref=str(path))
+    with engine.connection() as conn:
+        conn.execute(
+            "insert into triage.matrices"
+            " (matrix_uuid, artifact_id, matrix_kind, storage_uri, built_by_run)"
+            " values (%(u)s, %(a)s, 'train', %(s)s, %(r)s)",
+            {"u": as_uuid(matrix.id), "a": matrix.id, "s": str(path), "r": run_id},
+        )
+    record_use(engine, run_id, [matrix.id])
+    return matrix.id
+
+
+def test_history_matrices_before_and_after_history_slices(db_pool_greenfield, tmp_path):
+    """#111: a history matrix without history parents and one with them share a database.
+
+    Lineage, the derivation graph, GC collect, purge and a scoped reset handle both.
+    """
+    from tests.adapter_tests.test_history_slices import HISTORY
+
+    engine = db_pool_greenfield
+    run_id, cohort, labels = _setup(engine)
+    new = _build(
+        engine,
+        run_id,
+        cohort,
+        labels,
+        GRID[:2],
+        tmp_path / "store",
+        target_history=HISTORY,
+    )
+    assert len(new.history_slice_artifact_ids) == 2
+    old = _pre_111_history_matrix(engine, run_id, cohort, labels, new, tmp_path)
+
+    for matrix_id in (old, new.matrix_artifact_id):
+        parents = parents_of(engine, matrix_id)
+        assert (parents["cohort"], parents["labels"]) == (cohort, labels)
+        assert matrix_result_from_uuid(
+            engine, as_uuid(matrix_id)
+        ).matrix_artifact_id == (matrix_id)
+    assert "target_history" not in parents_of(engine, old)
+    assert parents_of(engine, new.matrix_artifact_id)["target_history"] in (
+        new.history_slice_artifact_ids
+    )
+
+    # the derivation graph: one target_history root per date, feeding the new matrix only
+    graph = run_derivation(UUID(run_id), engine)
+    history_nodes = [n for n in graph["nodes"] if n["kind"] == "target_history"]
+    assert len(history_nodes) == 2
+    edges = {(e["parent_id"], e["artifact_id"]) for e in graph["edges"]}
+    for history_id in new.history_slice_artifact_ids:
+        assert (history_id, new.matrix_artifact_id) in edges
+        assert (history_id, old) not in edges
+        assert not any(child == history_id for _, child in edges)
+
+    # a scoped reset deletes the history files with the rest of the Experiment
+    with engine.connection() as conn:
+        experiment = conn.execute(
+            "select experiment_hash from triage.runs where run_id = %(r)s",
+            {"r": run_id},
+        ).fetchone()["experiment_hash"]
+    result = reset_results(engine, ResetScope(experiments=(experiment,)), dry_run=True)
+    history_refs = [r for r in result.external if "/target_history/" in r]
+    assert len(history_refs) == 2
+
+    # GC: once the Experiment is archived, history slice files go to the storage layer
+    archive_experiment(engine, experiment)
+    dead = [row["artifact_id"] for row in gc_candidates(engine)]
+    assert set(new.history_slice_artifact_ids) <= set(dead)
+    assert old in dead
+    with engine.connection() as conn:
+        conn.execute(
+            "delete from triage.matrices where artifact_id = any(%(a)s)", {"a": dead}
+        )
+    external = collect(engine, dead)
+    refs = {item["output_ref"] for item in external if item["kind"] == "target_history"}
+    assert refs == set(history_refs)
+    purge(engine)
+    for history_id in new.history_slice_artifact_ids:
+        assert get_artifact(engine, history_id) is None

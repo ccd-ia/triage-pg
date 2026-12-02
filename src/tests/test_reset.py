@@ -391,8 +391,15 @@ def test_cli_all_with_confirm_and_bump(reset_cli, seeded):
     ) == ["v1", "reload-2026-11"]
 
 
-def test_scoped_reset_keeps_the_slices_another_experiment_reaches(triage_db, tmp_path):
-    """Feature slices (#105) are file-backed: a reset deletes the ones nothing else uses."""
+@pytest.mark.parametrize(
+    ("kind", "subdir"),
+    [("feature_group", "features"), ("target_history", "target_history")],
+)
+def test_scoped_reset_keeps_the_slices_another_experiment_reaches(
+    triage_db, tmp_path, kind, subdir
+):
+    """Feature slices (#105) and history slices (#111) are file-backed: a reset deletes the
+    ones nothing else uses."""
     from triage.artifacts import begin_slice
 
     pool = triage_db
@@ -416,12 +423,18 @@ def test_scoped_reset_keeps_the_slices_another_experiment_reaches(triage_db, tmp
     files = {}
     ids = {}
     for tag in ("only-a", "shared"):
-        deriv = derive("feature_group", {"slice": tag}, source_pins=PINS)
-        path = tmp_path / "features" / f"{tag}.parquet"
+        deriv = derive(kind, {"slice": tag}, source_pins=PINS)
+        path = tmp_path / subdir / f"{tag}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"s")
         begin_slice(
-            pool, deriv, config={}, source_pins=PINS, engine_versions={}, run_id=runs[0]
+            pool,
+            deriv,
+            config={},
+            source_pins=PINS,
+            engine_versions={},
+            run_id=runs[0],
+            kind=kind,
         )
         mark_built(pool, deriv.id, output_ref=str(path))
         files[tag], ids[tag] = path, deriv.id

@@ -463,7 +463,15 @@ export interface ModelDetailResponse {
 /** Stable NOTIFY/SSE payload contract (spec §4). */
 export interface ProgressDelta {
   run_id: string
-  kind: 'cohort' | 'labels' | 'feature_group' | 'matrix' | 'model' | 'evaluation' | 'run'
+  kind:
+    | 'cohort'
+    | 'labels'
+    | 'feature_group'
+    | 'target_history'
+    | 'matrix'
+    | 'model'
+    | 'evaluation'
+    | 'run'
   status: 'building' | 'built' | 'failed' | 'completed'
 }
 

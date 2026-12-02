@@ -113,6 +113,7 @@ const COL_BY_KIND: Record<string, number> = {
   cohort: 1,
   labels: 1,
   feature_group: 1,
+  target_history: 1,
   matrix: 2,
   model: 3,
   evaluate: 4,
