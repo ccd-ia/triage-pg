@@ -194,3 +194,12 @@ def test_predict_forward_scores_a_target_history_baseline(
     result = predict_forward(engine, model_id, FORWARD_DATE, storage_dir=storage)
 
     assert result.num_predictions == n_scored
+
+    # The forward build stores its date's history series like a run does (#111).
+    with engine.connection() as conn:
+        stored = conn.execute(
+            "select count(*) as n from triage.artifacts where kind = 'target_history'"
+            + " and status = 'built' and config->>'as_of_date' = %(d)s",
+            {"d": str(FORWARD_DATE)},
+        ).fetchone()["n"]
+    assert stored == 1

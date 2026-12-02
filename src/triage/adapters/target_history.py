@@ -42,6 +42,7 @@ from triage.util.db import DictRowPool
 logger = get_logger(__name__)
 
 __all__ = [
+    "history_series_schema",
     "TARGET_LAG_PREFIX",
     "HISTORY_SERIES_PREFIX",
     "DEFAULT_TARGET_HISTORY_LAGS",
@@ -51,6 +52,7 @@ __all__ = [
     "build_target_history_lags",
     "lag_label_dates",
     "build_target_history_series",
+    "history_series_for_date",
     "pivot_series_to_history_columns",
     "history_columns_in_order",
     "is_reserved_history_column",
@@ -110,6 +112,18 @@ LAG_BASELINE_CLASSES = frozenset(
 )
 
 _HISTORY_QUERY_PLACEHOLDER = "{as_of_date}"
+
+
+def history_series_schema() -> dict[str, Any]:
+    """The long raw series' columns and Polars dtypes, in order."""
+    import polars as pl
+
+    return {
+        "entity_id": pl.Int64,
+        "as_of_date": pl.Date,
+        "period": pl.Date,
+        "value": pl.Float64,
+    }
 
 
 # The values ``fill_missing_periods`` accepts. Unset (None) is the strict mode: a series with
@@ -355,26 +369,16 @@ def build_target_history_series(
     import polars as pl
 
     validate_history_query(history_query_template)
-    schema = {
-        "entity_id": pl.Int64,
-        "as_of_date": pl.Date,
-        "period": pl.Date,
-        "value": pl.Float64,
-    }
     frames: list[pl.DataFrame] = []
     with db_engine.connection() as conn:
         for as_of_date in as_of_dates:
-            rendered = history_query_template.format(as_of_date=f"'{as_of_date}'")
-            query = _history_select(rendered, as_of_date, cohort_artifact_id)
-            day = _copy_history_frame(conn, query)
+            day = history_series_for_date(
+                conn, history_query_template, as_of_date, cohort_artifact_id
+            )
             if day.height:
-                frames.append(
-                    day.with_columns(
-                        pl.lit(as_of_date, dtype=pl.Date).alias("as_of_date")
-                    ).select(list(schema))
-                )
+                frames.append(day)
     if not frames:
-        return pl.DataFrame(schema=schema)
+        return pl.DataFrame(schema=history_series_schema())
     frame = pl.concat(frames).sort(["entity_id", "as_of_date", "period"])
     logger.debug(
         "target-history raw series: %d rows over %d as_of_date(s)",
@@ -382,6 +386,33 @@ def build_target_history_series(
         len(as_of_dates),
     )
     return frame
+
+
+def history_series_for_date(
+    conn: Connection[DictRow],
+    history_query_template: str,
+    as_of_date: date,
+    cohort_artifact_id: str | None = None,
+):
+    """One as_of_date's raw series: ``entity_id, as_of_date, period, value``.
+
+    The ``history_query`` rendered at ``as_of_date``, restricted to the cohort's entities at
+    that date when ``cohort_artifact_id`` is given (#108), and sorted by
+    ``(entity_id, period)``. A date with no rows returns an empty frame with the full schema.
+    :func:`build_target_history_series` loops over it, and a history slice stores one call's
+    result (:mod:`triage.adapters.history_slices`).
+    """
+    import polars as pl
+
+    validate_history_query(history_query_template)
+    rendered = history_query_template.format(as_of_date=f"'{as_of_date}'")
+    query = _history_select(rendered, as_of_date, cohort_artifact_id)
+    day = _copy_history_frame(conn, query)
+    return (
+        day.with_columns(pl.lit(as_of_date, dtype=pl.Date).alias("as_of_date"))
+        .select(list(history_series_schema()))
+        .sort(["entity_id", "period"])
+    )
 
 
 def _history_select(
