@@ -21,7 +21,7 @@ audition, subset evaluations, monitoring, survival).
 Read them in order for the full course — smoke test, the two observation
 regimes on one dataset, the production surfaces, the three signal regimes —
 or jump to the row that matches you. The
-[onboarding one-pager](https://ccd-ia.github.io/triage-pg/onboarding.html) is the
+[onboarding one-pager](/triage-pg/onboarding/) is the
 system-at-a-glance map, and the runbook READMEs in the
 [repository](https://github.com/ccd-ia/triage-pg) stay the terse command
 references.

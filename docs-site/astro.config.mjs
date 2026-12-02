@@ -32,12 +32,7 @@ export default defineConfig({
           label: 'Start here',
           items: [
             { label: 'Welcome', slug: 'index' },
-            { label: 'FAQ', slug: 'faq' },
-            // The two published artifacts are static passthrough pages (public/),
-            // linked absolutely so the links-validator does not treat them as
-            // routes. They exist in English only.
-            { label: 'Onboarding one-pager', link: 'https://ccd-ia.github.io/triage-pg/onboarding.html' },
-            { label: 'vs DSSG triage', link: 'https://ccd-ia.github.io/triage-pg/triage-pg-vs-dssg-triage.html' },
+            { label: 'Onboarding one-pager', slug: 'onboarding' },
           ],
         },
         {
@@ -55,6 +50,15 @@ export default defineConfig({
         {
           label: 'Reference',
           autogenerate: { directory: 'reference' },
+        },
+        {
+          label: 'More',
+          items: [
+            { label: 'FAQ', slug: 'faq' },
+            // A static passthrough page (public/), linked absolutely so the
+            // links-validator does not treat it as a route.
+            { label: 'vs DSSG triage', link: 'https://ccd-ia.github.io/triage-pg/triage-pg-vs-dssg-triage.html' },
+          ],
         },
       ],
       plugins: [starlightLinksValidator()],

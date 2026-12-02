@@ -59,7 +59,6 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') }}
           files: |
-            docs/onboarding.html
             docs/triage-pg-vs-dssg-triage.html
 
   # GHCR packages default to PRIVATE even when the repo is public — visibility is a

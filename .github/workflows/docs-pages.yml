@@ -1,8 +1,8 @@
 # Publishes the docs site (Astro Starlight, docs-site/) to GitHub Pages:
 # https://ccd-ia.github.io/triage-pg/ — the Starlight index is the site root
 # (IA decision 2026-07-12, specs/dssg-style-tutorials-github-pages.html);
-# onboarding.html + the DSSG comparison keep their URLs via public/ passthrough
-# (docs-site/scripts/prebuild.mjs). The build fails on broken internal links
+# the DSSG comparison keeps its URL via public/ passthrough, and onboarding.html
+# redirects to the onboarding page (docs-site/scripts/prebuild.mjs). The build fails on broken internal links
 # (starlight-links-validator), so a red run here means a real docs defect.
 # Pages enabled 2026-07-11 (Source: GitHub Actions).
 

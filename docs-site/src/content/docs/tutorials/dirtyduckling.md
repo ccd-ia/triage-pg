@@ -232,7 +232,7 @@ Five things worth 60 seconds each:
 - The [**Baselines reference**](/triage-pg/reference/baselines/) — a metric
   floor for every `problem_type` (Dummy, time-series, marginal survival) and
   how to read the floor-vs-model gap.
-- The [onboarding one-pager](https://ccd-ia.github.io/triage-pg/onboarding.html)
+- The [onboarding one-pager](/triage-pg/onboarding/)
   for the system-at-a-glance view.
 - `just tutorial-down` stops the database; `just tutorial-clean` removes it
   entirely (containers, images, volumes).
