@@ -16,6 +16,26 @@ you replace a model in production.
 
 The sections below list what else changes, newest release first.
 
+## v1.6.7: missing-value flags are features; the target history is stored once per date
+
+**Missing-value flags reach the model.** Every imputation rule except
+`zero_noflag`, `null_category` and `error` now adds a `<feature>__missing`
+column (1 where the value was missing, else 0) beside the imputed feature, and
+models train on it. The list of flags comes from the imputation policy, not
+from the data, so a flag column is present (all 0) even in a matrix where no
+value was missing; one model group therefore keeps one feature list across
+splits. Before, `zero` and `zero_noflag` built the same matrix. Matrices are
+wider by one column per flagged feature, and model scores change. A flag
+belongs to its base feature's feature group.
+
+**The target-history series is stored once per `as_of_date`.** With a
+`history_query`, triage-pg runs the query once for each date and every matrix
+that holds the date reads the stored series (see the
+[FAQ](/triage-pg/faq/#where-do-my-features-live-now-and-when-are-they-reused)).
+On the DirtyDuck regression tutorial the query runs 5 times instead of 14, and
+every matrix is the same as before. `triage db upgrade` adds the
+`target_history` artifact kind.
+
 ## v1.6.6: features are computed once per as_of_date
 
 From v1.6.6, triage-pg stores each date's features once and every matrix
