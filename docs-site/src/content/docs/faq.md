@@ -1,47 +1,61 @@
 ---
 title: FAQ
-description: The questions users actually hit — 0-entity matrices, precision@k against DSSG, missing history periods, unlabeled entities, stale scores, adding an estimator, ignored feature groups, and the editable-install estimator error.
+description: Common questions — rebuilds after an upgrade, where stored features live, precision@k against DSSG, unlabeled entities, missing history periods, the latest score, adding an estimator, feature groups, and connecting to the right database.
 sidebar:
   order: 2
 ---
 
-The questions that come up over and over, and where each answer lives in the
-design. Every answer here traces to a concrete behaviour — an ADR, a CLI flag,
-or a config rule — not folklore.
+The questions that come up over and over. Every answer traces to a concrete
+behaviour, a CLI flag or a config rule.
 
 ---
 
-## Why did my run produce 0-entity (empty) matrices?
+## My first run after upgrading rebuilt every matrix.
 
-Almost always a **cache-identity leak**: the cohort and labels artifacts must
-include the `as_of_dates` they were built for in their identity. If those dates
-don't enter the hash, a later run over a *different* temporal grid can silently
-cache-hit a cohort/labels artifact that was populated at other dates. The matrix
-then inner-joins your entities against a cohort that is empty *for the dates you
-asked about* — and you get zero rows.
-
-This is exactly why forward scoring and retraining fold the single scoring date
-back into the cohort/label config before building (see
-`triage.adapters.forward.dated_config`): the experiment path pins its dates
-upstream in the temporal config and deliberately excludes them from cohort/label
-identity, but a one-off date is *not* derivable from the config, so it must enter
-identity or the inner join comes back empty. If you're assembling artifacts
-outside the normal `run` path, make sure the dates are part of what you hash.
-
-See [identity and caching](/triage-pg/concepts/identity-and-caching/) and
-[point-in-time correctness](/triage-pg/concepts/point-in-time-correctness/).
+That is expected. triage-pg's own version is part of every artifact's identity,
+so the first run after an upgrade builds features, matrices and models again.
+Later runs reuse them. [Upgrading](/triage-pg/reference/upgrading/) lists what
+else each release changes.
 
 ---
 
-## My precision@k does not match DSSG triage's, or changed after upgrading to v1.3.0.
+## Where do my features live now, and when are they reused?
 
-Check how many of your test rows have a label. Since v1.3.0 triage-pg computes
-threshold metrics the way DSSG triage did: rank
-every scored row, cut at k, then count only the labeled rows inside the cut.
-Before v1.3.0 it dropped the unlabeled rows first, so `precision@100_abs` meant
-"the top 100 among labeled entities". When every test row is labeled the two
-agree. When labels are selective (an inspection nobody made), they do not, and
-`triage db upgrade` recomputes the stored values.
+triage-pg computes the features of each `as_of_date` once and stores them as
+one Parquet file under `<storage root>/features/`. A matrix that holds that
+date reads the file instead of running the feature queries again. That covers
+three common cases:
+
+- You change the label query. The matrices are rebuilt, and featurizer does not
+  run.
+- You change the imputation policy. The same.
+- One Experiment has overlapping splits. Each date is computed once, not once
+  for every matrix that holds it. On the DirtyDuck tutorial that is 5 date
+  computations in place of 14.
+
+A change to the temporal grid builds the cohort and the labels again, which is
+cheap SQL, and reuses the stored features of every date the old and the new
+grid share. A change to the feature configuration or to the cohort query
+computes new features.
+
+The stored features take disk space: roughly as much again as the features
+inside the matrices. `triage gc` removes the files no live matrix uses.
+
+Stored features are reused for as long as each source's `version_label` stays
+the same. If you correct or backfill a source's data in place, change its
+version label (or reset the affected Experiments). Otherwise later runs reuse
+the features computed from the old data. A source with no version is never
+trusted across runs: its features are reused only within the run that
+computed them.
+
+---
+
+## My precision@k does not match DSSG triage's.
+
+Check how many of your test rows have a label. triage-pg computes threshold
+metrics the way DSSG triage did: rank every scored row, cut at k, then count
+only the labeled rows inside the cut. When labels are selective (an inspection
+nobody made), many rows in the cut have no label.
 
 `num_labeled_above_threshold` in `triage.evaluations` is the precision
 denominator: how many labels the number rests on. The remaining difference from
@@ -86,124 +100,9 @@ row. Fix it one of two ways:
   many).
 
 `triage check history experiment.yaml` lists the gaps before a run, with the
-entities that have the most, and builds nothing. A config written for v1.5.0
-with a `history_query` also needs the new `history_period` key (for example
-`'1 month'`); without it the config is refused at the start of the run. Make it
+entities that have the most, and builds nothing. Set `history_period` to
 the label's window (`'6 month'` for a six-month label) and sum what the label
-sums, or the raw-series baselines forecast another quantity than the label. The
-numbers of the time-series baselines change where an entity had gaps, and the
-matrices are rebuilt, not reused.
-
----
-
-## My first run after upgrading to v1.6.6 rebuilt every matrix.
-
-From v1.6.6, triage-pg stores each date's features once and every matrix
-that holds that date reads them. The matrix's identity now names those stored
-features, and triage-pg's own version is part of every artifact's identity, so
-the first run after the upgrade builds features, matrices and models again.
-Later runs reuse them. No feature changes name or value. The rows of a matrix
-are now sorted by `as_of_date` and `entity_id`.
-
----
-
-## Where do my features live now, and when are they reused?
-
-triage-pg computes the features of each `as_of_date` once and stores them as
-one Parquet file under `<storage root>/features/`. A matrix that holds that
-date reads the file instead of running the feature queries again. That covers
-three common cases:
-
-- You change the label query. The matrices are rebuilt, and featurizer does not
-  run.
-- You change the imputation policy. The same.
-- One Experiment has overlapping splits. Each date is computed once, not once
-  for every matrix that holds it. On the DirtyDuck tutorial that is 5 date
-  computations in place of 14.
-
-A change to the temporal grid builds the cohort and the labels again, which is
-cheap SQL, and reuses the stored features of every date the old and the new
-grid share. A change to the feature configuration or to the cohort query
-computes new features.
-
-The stored features take disk space: roughly as much again as the features
-inside the matrices. `triage gc` removes the files no live matrix uses.
-
-Stored features are reused for as long as each source's `version_label` stays
-the same. If you correct or backfill a source's data in place, change its
-version label (or reset the affected Experiments). Otherwise later runs reuse
-the features computed from the old data. A source with no version is never
-trusted across runs: its features are reused only within the run that
-computed them.
-
----
-
-## My first run after upgrading to v1.6.5 rebuilt every matrix.
-
-triage-pg v1.6.5 runs on featurizer v1.6.0. The engine version is part of every
-artifact's identity, so the first run after the upgrade builds features,
-matrices and models again instead of reusing them. Later runs reuse them as
-before.
-
-No feature changes name or value. featurizer v1.6.0 changes only how it reads
-the feature query: it runs the query once instead of twice, and it decodes the
-result in bounded batches. Before, featurizer held the whole decoded result in
-memory at once, so its peak memory grew with rows × columns. A matrix of
-millions of rows and hundreds of columns could exhaust the machine's memory.
-On the DirtyDuck tutorial, the eight matrices and every evaluation came out
-identical on both versions, and featurizer took 1.9 s in place of 3.5 s.
-
----
-
-## My features changed after upgrading to v1.5.0.
-
-triage-pg v1.5.0 runs on featurizer v1.5.0, which changes the values of some
-columns and keeps every column name. Three groups of columns move:
-
-- **The sequence primitives** (`sequence_entropy`, `markov_conditional_entropy`,
-  `max_transition_prob`, `state_volatility`, `transition_matrix_summary`,
-  `rework_count`, `ngram_2_freq`, `ngram_3_freq`, `time_in_current_state`). A
-  NULL category now counts as a state, so a step into or out of a NULL is a
-  transition. `ngram_3_freq` on a series of two rows is now NULL.
-- **The interval columns of `skewness`, `kurtosis`, `harmonic_mean` and
-  `geometric_mean`.** Before, each `|interval=…` column repeated the
-  whole-history value. Now each one reads only its window.
-- **Interval columns with a `timestamp` as-of date, or an interval with a time
-  part** such as `PT12H`. A window now ends at the as-of instant. With a `date`
-  as-of date and intervals of whole days, weeks, months or years, nothing moves.
-
-One change is triage-pg's own. The target's identifier columns other than its
-id are no longer features: the key of a relationship the target is a parent of
-(a `site_id` on a `person` target), an `index` variable, and its spatial index.
-They were reaching the matrix as numbers, so a model could read a surrogate key
-as an ordinal. A matrix of such a target now has those columns fewer, and its
-width equals the feature count that `triage analyze-config` prints. To
-keep one as a feature, declare it under the target's `variables:`.
-
-The engine version is part of every artifact's identity, so the first run after
-upgrading rebuilds features, matrices and models on its own. Compare the new
-models with the old ones before you replace a model in production.
-
----
-
-## My feature count dropped after upgrading to v1.3.1.
-
-featurizer v1.3.1 stops emitting window features on an entity without a
-`temporal_ix`: `cum_sum`, `cum_mean`, `cum_max`, `cum_min`, `cum_count`,
-`first`, `last`, `previous`, `cdf`, `percent_rank` and `ntile`. Two cases lose
-columns:
-
-- **An undated target.** The target holds one row per id under each as-of date,
-  so `CUM_SUM(<target>.X)` equalled `X`. The dropped columns were copies, and no
-  remaining column changes value. DirtyDuck goes from 147 to 107 columns, all 40
-  of them `CUM_SUM(facilities.…)`.
-- **An undated child whose `id` several rows share.** `last`, `first`, `previous`
-  and `ntile` depended on the order PostgreSQL read the rows in. Retrain a model
-  that used one of them.
-
-The engine version is part of every artifact's identity, so the first run after
-upgrading rebuilds features, matrices and models on its own. To keep a window
-feature, give the entity a `temporal_ix`.
+sums, or the raw-series baselines forecast another quantity than the label.
 
 ---
 
@@ -256,32 +155,6 @@ commands read.
 
 ---
 
-## I get `ValueError: Cannot resolve a distribution for estimator module 'triage'`
-
-The estimator library's version enters **model identity**, so
-`engine_versions_for('model', …)` has to reverse-map the estimator's import
-package to its installed distribution. It does that via
-`importlib.metadata.packages_distributions()`, which reads `top_level.txt` /
-`RECORD` — and a PEP 660 **editable install** (a plain `uv sync` of this project,
-as in CI) frequently omits those, so triage-pg's own `triage.*` estimators
-resolve to nothing even though the distribution *is* installed.
-
-Current triage-pg handles this in two more steps. When the reverse-map is empty
-it **falls back to the module name** as the distribution name (which holds for
-`triage`, `sklearn`, `sksurv`, …). When that fails too, it looks for the
-editable install whose project directory holds the module, through the install's
-`direct_url.json` or `.pth` file. So an estimator from your own project resolves
-even when the distribution is named differently from its packages (distribution
-`med-supply`, package `forecasting`).
-
-If you still hit this error, the message names where the module was found. The
-project that provides it is not installed in the environment that runs triage:
-install it (`uv sync`, `pip install -e .`) rather than adding it to
-`PYTHONPATH`. See
-[identity and caching](/triage-pg/concepts/identity-and-caching/).
-
----
-
 ## How do I add an estimator?
 
 Put its **dotted `class_path`** under `grid_config`, with each hyperparameter as a
@@ -308,13 +181,25 @@ game — the class path is resolved at train time. See the
 
 ---
 
+## I get `ValueError: Cannot resolve a distribution for estimator module …`
+
+The estimator library's version is part of a model's identity, so triage-pg
+looks up the installed distribution that provides the estimator's module. This
+error means it found none: the project that provides the module is not
+installed in the environment that runs triage. Install it (`uv sync`,
+`pip install -e .`) rather than adding it to `PYTHONPATH`. The message names
+where the module was found. See
+[identity and caching](/triage-pg/concepts/identity-and-caching/).
+
+---
+
 ## My feature group is being ignored.
 
 `feature_groups` must be **nested under `feature_config`**. A
 top-level `feature_groups:` key at the root of the experiment config is not read
 by the adapter — it's silently ignored, so you get today's default behaviour (one
-implicit group, one Run) with no error. The config validator now emits a warning
-when it sees a stray top-level `feature_groups`, but the fix is to move it inside
+implicit group, one Run) with no error. The config check warns about a
+top-level `feature_groups` and the run goes on without it. Move it inside
 `feature_config`:
 
 ```yaml
@@ -326,13 +211,13 @@ feature_config:
 ```
 
 The adapter strips `feature_groups` back out before featurizer (or the
-`feature_group` node identity) ever sees it — featurizer stays group-agnostic
-; grouping is a triage-pg concern over featurizer's columns. See the
+`feature_group` node identity) ever sees it: featurizer knows nothing of
+groups, which are a triage-pg concern over featurizer's columns. See the
 [configuration reference](/triage-pg/reference/configuration/).
 
 ---
 
-## My run aborts on a feature column ending in `~1c0ca6e8`.
+## My feature group glob matches no column ending in `~<hash>`.
 
 The message reads *"feature column `…frecuen~1c0ca6e8` matches no
 `feature_groups.definitions` glob"*, and its advice — add a glob or widen one —
@@ -364,21 +249,6 @@ works; matching the label is additional, not a replacement.
 
 ---
 
-## `triage score` scattered Parquet files into my cron directory.
-
-Fixed. `--project-path` (the matrix output root) now **defaults to the model's
-own artifact root** — the parent of its recorded `artifact_uri` — so a bare
-scheduled line like `triage score --model-id 42 --as-of-date 2026-07-01` writes
-its production matrix beside the model's existing artifacts, not into whatever
-CWD the scheduler happened to hand it. The same default applies to
-`retrainpredict`, so retrained artifacts land next to the originals.
-
-Pass `--project-path` only when you actually want to redirect output somewhere
-else. If you're seeing Parquets in your cron directory, you're on an older build
-where the default was the CWD — update.
-
----
-
 ## The tutorial fails at `db upgrade` / can't connect.
 
 Two usual causes:
@@ -405,37 +275,26 @@ Two usual causes:
 
 ## Can triage-pg share a database with a project that already has schemas?
 
-Yes. Everything it creates lives in the `triage` schema — the 41 tables, the
-views, the enums, the metric functions — **including alembic's stamp table**,
+Yes. Everything it creates lives in the `triage` schema: the tables, the views,
+the enums, the metric functions and alembic's stamp table,
 `triage.results_schema_versions`. Nothing is written to `public`, and nothing is
-written to your schemas. Drop the schema and triage-pg is gone.
-
-That last part was not true before **v1.1.2**: the stamp table was created
-unqualified, so PostgreSQL resolved it through the connecting role's
-`search_path` and it landed in whatever schema came first there. On a role
-carrying `search_path = raw, clean, ontology, …` that meant a `raw`-schema table
-triage-pg had no business creating. Upgrading is automatic — `triage db upgrade`
-moves an old stamp into `triage` before running anything, so a database already
-at head stays at head and no migration replays. The manual equivalent, if you
-would rather do it yourself first:
-
-```sql
-alter table public.results_schema_versions set schema triage;
-```
-
-The registry control-plane database gets the same treatment in its own schema
+written to your schemas. Drop the schema and triage-pg is gone. The registry
+control-plane database works the same way in its own schema
 (`registry.registry_schema_versions`).
+
+Releases before v1.1.2 created the stamp table through the connecting role's
+`search_path`, so it could land in one of your schemas. `triage db upgrade`
+moves an old stamp into `triage` before running anything.
 
 ---
 
 ## Why did my command connect to the tutorial database instead of my own?
 
-Because a `database.yaml` in the current directory outranks `PG*` /
-`DATABASE_URL` — [documented precedence](/triage-pg/reference/cli/), and the repo
-root ships example connection files. Run a command from there with a production
-environment loaded and the file still wins.
-
-Since v1.1.2 that is at least loud: when a `database.yaml` is picked up while the
-environment names a *different* database, the CLI logs a warning naming both. To
-use the environment, run from a directory without a `database.yaml` — or name the
-file you mean with `--dbfile`, which is always honoured without complaint.
+Because a `database.yaml` in the current directory outranks `PG*` and
+`DATABASE_URL` ([documented precedence](/triage-pg/reference/cli/)). The
+tutorials have you create connection files such as `dirtyduck-database.yaml`
+in the repository root, so a command run from there can pick one up even with
+another environment loaded. When a `database.yaml` is picked up while the
+environment names a different database, the CLI logs a warning naming both.
+To use the environment, run from a directory without a `database.yaml`, or name
+the file you mean with `--dbfile`, which is always honoured.
