@@ -476,6 +476,25 @@ def test_residuals_cli_refuses_a_classifier(run_cli, db_pool_greenfield):
     assert f"triage plot calibration {model_id}" in text
 
 
+def test_residual_summary_with_an_error_whose_square_underflows(db_pool_greenfield):
+    """1e-200 squared is below float8's range: it counts as 0, it does not raise (#123)."""
+    model_id = _seed(db_pool_greenfield)
+    d = TEST_DATES[2]  # every label is 0 on this date
+    with db_pool_greenfield.connection() as conn:
+        conn.execute(
+            "update triage.predictions set score = 1e-200"
+            " where entity_id = 1 and as_of_date = %(d)s",
+            {"d": d},
+        )
+        row = conn.execute(
+            "select rmse from triage.regression_residual_summary(%(m)s)"
+            " where as_of_date = %(d)s",
+            {"m": model_id, "d": d},
+        ).fetchone()
+    errors = [0.0 if e == 1 else _forecast(e, d) - _outcome(e, d) for e in ENTITIES]
+    assert row["rmse"] == pytest.approx(float(np.sqrt(np.mean(np.square(errors)))))
+
+
 def test_migration_0033_round_trips(db_pool_greenfield, db_url):
     from triage.component.results_schema import downgrade_db, upgrade_db
 

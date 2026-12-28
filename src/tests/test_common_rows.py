@@ -471,3 +471,22 @@ def test_compare_rows_cli(run_cli, db_pool_greenfield):
     assert {r["model_group_id"] for r in payload} == {a, c}
     code, text = run_cli("postmodel", "compare-rows", EXP, "--groups", f"{a}")
     assert code == 2 and "two or more model groups" in text
+
+
+def test_common_rows_rmse_with_an_error_whose_square_underflows(db_pool_greenfield):
+    """1e-200 squared is below float8's range: it counts as 0, it does not raise (#123)."""
+    groups = _seed(db_pool_greenfield)
+    with db_pool_greenfield.connection() as conn:
+        conn.execute("update triage.labels set outcome = 0 where entity_id = 1")
+        conn.execute("update triage.predictions set score = 1e-200 where entity_id = 1")
+        rows = conn.execute(
+            "select model_group_id, n_common, rmse_common"
+            " from triage.common_rows_metrics(%(g)s::bigint[])",
+            {"g": list(groups.values())},
+        ).fetchall()
+    # 80 common rows: one with a zero error, 79 with the group's constant error.
+    expected = {gid: GROUPS[name][1] * (79 / 80) ** 0.5 for name, gid in groups.items()}
+    assert len(rows) == len(GROUPS) * len(DATES)
+    for r in rows:
+        assert r["n_common"] == 80
+        assert r["rmse_common"] == pytest.approx(expected[r["model_group_id"]])
