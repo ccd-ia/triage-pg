@@ -570,6 +570,66 @@ def test_build_model_cache_hit_on_rerun(db_pool_greenfield, tmp_path):
     assert n_model_artifacts == 1
 
 
+def test_upgrading_a_library_the_estimator_declares_builds_a_new_model(
+    db_pool_greenfield, tmp_path, monkeypatch
+):
+    """An estimator's ``engine_distributions`` enter the model's identity (ADR-0016): the
+    same version is a cache hit, another version is another model (#125)."""
+    import importlib.metadata
+
+    from sklearn.tree import DecisionTreeClassifier
+
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_source(engine)
+    storage = str(tmp_path / "store")
+    cohort, labels = _build_cohort_and_labels(engine, run_id, [TRAIN_AS_OF])
+    train = build_matrix(
+        engine,
+        run_id,
+        featurizer_config=_featurizer_config(),
+        cohort_artifact_id=cohort,
+        labels_artifact_id=labels,
+        temporal_config=_temporal_config(),
+        imputation_policy=ImputationPolicy.model_validate({"all": {"type": "zero"}}),
+        matrix_kind="train",
+        as_of_dates=[TRAIN_AS_OF],
+        label_timespan=LABEL_TIMESPAN,
+        storage=LocalStorage(),
+        storage_root=storage,
+        source_pins=_PINS,
+    )
+
+    real = importlib.metadata.version
+
+    def build(wrapped_version: str):
+        monkeypatch.setattr(
+            importlib.metadata,
+            "version",
+            lambda name: wrapped_version if name == "wrapped-lib" else real(name),
+        )
+        return build_model(
+            engine,
+            run_id,
+            train_matrix_result=train,
+            class_path=CLASS_PATH,
+            hyperparameters={"max_depth": 3},
+            random_seed=99,
+            storage=LocalStorage(),
+            storage_root=storage,
+            source_pins=_PINS,
+        )
+
+    monkeypatch.setattr(
+        DecisionTreeClassifier, "engine_distributions", ("wrapped-lib",), raising=False
+    )
+    first = build("1.0")
+    assert build("1.0").cache_hit is True
+    upgraded = build("1.1")
+    assert upgraded.cache_hit is False
+    assert upgraded.model_artifact_id != first.model_artifact_id
+
+
 def test_feature_importance_values_linear_betas_and_odds():
     """Linear estimators (coef_) -> kind='coef', signed β, odds-ratio exp(β), ranking |β|."""
     import math
