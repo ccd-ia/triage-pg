@@ -12,9 +12,11 @@ sklearn-computed) reference values.
 
 import json
 import math
+import re
 
 import numpy as np
 import pytest
+from psycopg.errors import NumericValueOutOfRange
 from sklearn import metrics as skmetrics
 from sklearn.calibration import calibration_curve
 
@@ -635,6 +637,104 @@ def test_migration_0023_round_trips(db_pool_greenfield, db_url):
 
     upgrade_db(dburl=db_url, revision="head")
     assert _evaluate(engine, model_id, ["brier", "log_loss", "ece@10"]) == 3
+
+
+# ------------------------------------------- squared errors below float8's range (#123)
+
+# 1e-200 squared is 1e-400: float8 cannot hold it, and PostgreSQL raises instead of
+# rounding to 0 the way numpy does.
+_TINY = 1e-200
+
+
+def test_brier_with_a_score_whose_square_underflows(greenfield_engine):
+    engine = greenfield_engine
+    model_id = _seed_model(engine)
+    scores = [0.9, _TINY, 0.0, 0.3]
+    labels = [1, 0, 0, 1]
+    _seed_predictions_and_labels(engine, model_id, scores, labels, [1, 2, 3, 4])
+
+    assert _evaluate(engine, model_id, ["brier"]) == 1
+
+    row = _eval_row(engine, model_id, "brier")
+    assert row["value"] == pytest.approx(
+        skmetrics.brier_score_loss(labels, scores), abs=1e-12
+    )
+    assert row["num_labeled"] == 4
+
+
+def test_rmse_and_r2_with_an_error_whose_square_underflows(greenfield_engine):
+    engine = greenfield_engine
+    model_id = _seed_model(engine)
+    preds = [_TINY, 2.0, 3.5, -1.0]
+    actual = [0.0, 2.5, 3.0, -1.0]
+    _seed_predictions_and_labels(engine, model_id, preds, actual, [1, 2, 3, 4])
+
+    evaluate_in_db(
+        engine,
+        model_id,
+        AS_OF_DATE,
+        LABEL_TIMESPAN,
+        metric_config={"regression_metrics": ["rmse", "r2"]},
+    )
+
+    assert _eval_row(engine, model_id, "rmse")["value"] == pytest.approx(
+        math.sqrt(skmetrics.mean_squared_error(actual, preds))
+    )
+    assert _eval_row(engine, model_id, "r2")["value"] == pytest.approx(
+        skmetrics.r2_score(actual, preds)
+    )
+
+
+def _function_sources(pool):
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "select p.oid::regprocedure::text as signature, p.prosrc as source"
+            " from pg_proc p where p.pronamespace = 'triage'::regnamespace"
+        ).fetchall()
+    return {r["signature"]: r["source"] for r in rows}
+
+
+def test_migration_0044_changes_only_the_squares(db_pool_greenfield, db_url):
+    """The bodies 0044 replaces are the live ones: apart from the squares nothing differs,
+    so no metric a later revision added to a function is lost."""
+    downgrade_db(dburl=db_url, revision="0044_squared_error_underflow")
+    after = _function_sources(db_pool_greenfield)
+    downgrade_db(dburl=db_url, revision="0043_target_history_kind")
+    before = _function_sources(db_pool_greenfield)
+
+    assert set(after) - set(before) == {"triage.square(double precision)"}
+    assert set(before) <= set(after)
+    changed = {s for s in before if before[s] != after[s]}
+    assert {s.split("(")[0] for s in changed} == {
+        "triage.probability_metric",
+        "triage.regression_metric",
+        "triage.common_rows_metrics",
+        "triage.regression_residual_summary",
+    }
+    for s in changed:
+        squared = re.sub(r"power\((.+), 2\)", r"triage.square(\1)", before[s])
+        assert after[s] == squared, s
+
+
+def test_migration_0044_round_trips(db_pool_greenfield, db_url):
+    """0044 downgrades (the square raises again, the helper is gone) and re-upgrades."""
+    engine = db_pool_greenfield
+    model_id = _seed_model(engine)
+    _seed_predictions_and_labels(engine, model_id, [0.9, _TINY], [1, 0], [1, 2])
+
+    downgrade_db(dburl=db_url, revision="0043_target_history_kind")
+    with pytest.raises(NumericValueOutOfRange, match="underflow"):
+        _evaluate(engine, model_id, ["brier"])
+    with engine.connection() as conn:
+        assert (
+            conn.execute(
+                "select to_regprocedure('triage.square(double precision)') as f"
+            ).fetchone()["f"]
+            is None
+        )
+
+    upgrade_db(dburl=db_url, revision="head")
+    assert _evaluate(engine, model_id, ["brier"]) == 1
 
 
 # ------------------------------------------------------------------------- bias
