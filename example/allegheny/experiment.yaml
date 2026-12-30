@@ -1,0 +1,191 @@
+# Allegheny County (Pittsburgh) food facility inspections: end-to-end run
+#
+# Problem: which facilities will have a high-severity violation in a routine inspection
+# during the next 6 months? It is DirtyDuck's question in another county, over 11 years.
+# Data: the allegheny docker (`just allegheny-up`), ontology.entities (16,652 inspected
+# facilities) and ontology.events (124,674 inspections, 2014-01-02 to 2025-07-31).
+# allegheny/README.md records the decisions behind every block of this file.
+
+problem_type: classification
+
+# Same observation regime as example/dirtyduck/experiment.yaml, so that the two can be
+# compared: the label exists only for the facilities the department inspected in the
+# window. The outcome of the others is unknown, not zero.
+task_framing: resource_prioritization
+
+temporal_config:
+  # Severity is recorded from July 2014 (allegheny/README.md, decision 2), so no as_of_date
+  # is placed before that month. The first label window starts in 2015.
+  feature_start_time: '2014-07-01'
+  feature_end_time: '2025-07-01'
+  label_start_time: '2015-01-01'
+  # The archive ends on 2025-07-31: 2025-07-01 closes the last complete 6-month window.
+  label_end_time: '2025-07-01'
+  # Retrain every year: 10 splits, tested on 1 January of 2016 to 2025. The splits cross
+  # 2020 and 2021 on purpose (decision 3).
+  model_update_frequency: '1year'
+  training_as_of_date_frequencies: '6month'
+  training_label_timespans: ['6month']
+  # One test as_of_date per split ('0day'), as in DirtyDuck.
+  test_as_of_date_frequencies: '6month'
+  test_durations: '0day'
+  test_label_timespans: ['6month']
+  max_training_histories: '5year'
+
+cohort_config:
+  name: active_facilities
+  # Facilities first inspected before the as_of_date and not closed by then. The close date
+  # of the 2025 register is used here and nowhere else.
+  query: |
+    select e.entity_id
+    from ontology.entities as e
+    where e.activity_period @> {as_of_date}::date
+      and e.start_time < {as_of_date}::date
+
+label_config:
+  name: high_severity_violation
+  # 1 when a routine inspection in the window found at least one high-severity violation.
+  # Only routine inspections count: reinspections, complaints and COVID-19 assessments are
+  # history (features), not outcomes (decision 2).
+  query: |
+    select
+      entity_id,
+      bool_or(n_high > 0)::integer as outcome
+    from ontology.events
+    where purpose_group = 'routine'
+      and {as_of_date}::date <= date
+      and date < {as_of_date}::date + {label_timespan}
+    group by entity_id
+
+# featurizer ER-graph: facilities are the target entity, inspections are child events.
+feature_config:
+  target: facilities
+  max_depth: 2
+  # A facility has a routine inspection about once a year (median gap 369 days), so the
+  # windows are longer than DirtyDuck's P1M/P3M/P6M.
+  intervals:
+    - P6M
+    - P1Y
+    - P3Y
+
+  # A short primitive set. The default set composes transforms over every numeric variable
+  # and produces colliding names longer than PostgreSQL's 63 bytes.
+  aggregations: [count, sum, mean, max]
+  transformations: []
+
+  entities:
+    - alias: facilities
+      id: entity_id
+      table: ontology.entities
+      # Only the category is a feature. It comes from the 2025 register, as do the
+      # municipality and the zip code; status, placard, start date, seats and area are not
+      # in the ontology at all (decision 1).
+      variables:
+        facility_name:
+          type: text
+          role: identifier
+        category:
+          type: categorical
+          role: categorical
+          # 15 of the 53 categories: 82% of the facilities. The rest are all-zero.
+          vocabulary:
+            - "Restaurant without Liquor"
+            - "Chain Restaurant without Liquor"
+            - "Restaurant with Liquor"
+            - "Chain Restaurant with Liquor"
+            - "Chain Retail/Convenience Store"
+            - "Chain Packaged Food Only"
+            - "Retail/Convenience Store"
+            - "Mobile - Tier II ( Prepared Foods)"
+            - "Packaged Food Only"
+            - "Child Food Service"
+            - "School Full Service Kitchen"
+            - "Adult Food Service"
+            - "Transient Retail Food Processor"
+            - "Transient Caterer"
+            - "Food Processor"
+
+    - alias: inspections
+      id: ~
+      table: ontology.events
+      # 'date' is the inspection date: the day its result became known.
+      temporal_ix: date
+      variables:
+        # How many visits of each kind (SUM of a 0/1 flag over the window).
+        is_routine:
+          type: numeric
+        is_reinspection:
+          type: numeric
+        is_complaint:
+          type: numeric
+        # What the visits found. NULL before July 2014, when severity was not recorded.
+        n_violations:
+          type: numeric
+        n_high:
+          type: numeric
+        n_medium:
+          type: numeric
+        n_low:
+          type: numeric
+
+  relationships:
+    - parent:
+        entity: facilities
+        key: entity_id
+      child:
+        entity: inspections
+        key: entity_id
+
+# The same small grid as DirtyDuck, with the same three floors.
+grid_config:
+  'sklearn.tree.DecisionTreeClassifier':
+    max_depth: [3, 5]
+    min_samples_split: [50]
+  'sklearn.ensemble.RandomForestClassifier':
+    n_estimators: [10]
+    max_depth: [3]
+    min_samples_split: [50]
+  'triage.component.catwalk.estimators.classifiers.ScaledLogisticRegression':
+    C: [0.01, 1.0]
+    penalty: ['l2']
+    max_iter: [1000]
+  # Constant floor: every facility gets the base rate.
+  'sklearn.dummy.DummyClassifier':
+    strategy: ['prior']
+  # Expert heuristic: sort the facilities by the high-severity violations of the last
+  # 3 years. The feature name must match the featurizer column exactly.
+  'triage.component.catwalk.baselines.rankers.BaselineRankMultiFeature':
+    rules:
+      - - feature: 'SUM(inspections.n_high|interval=P3Y)'
+          low_value_high_score: false
+  # Binary floor: flag the facilities with a high-severity violation in the last year.
+  'triage.component.catwalk.baselines.thresholders.SimpleThresholder':
+    rules:
+      - - 'SUM(inspections.n_high|interval=P1Y) > 0'
+
+# Declared sources, so that the derivation DAG can pin them.
+sources:
+  - name: ontology_entities
+    relation: ontology.entities
+    # The first inspection in the archive: the day the data first knows the facility.
+    knowledge_date_column: start_time
+    version_label: 'allegheny-v1'
+    role: entity
+    type_column: category
+    description: Inspected food facilities of Allegheny County (WPRDC, 2014-2025 archive)
+
+  - name: ontology_events
+    relation: ontology.events
+    knowledge_date_column: date
+    version_label: 'allegheny-v1'
+    role: event
+    type_column: purpose_group
+    description: Inspection visits with their violations counted by severity
+
+# Zero is fit-free, so train and test are imputed the same way. A facility with no visit in
+# a window has a zero count; the flag column tells that zero apart from a measured one.
+imputation_config:
+  count:
+    type: zero_noflag
+  all:
+    type: zero

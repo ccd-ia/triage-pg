@@ -147,6 +147,7 @@ just docs-site               # Astro Starlight docs site, hot reload
 just tutorial-up             # DirtyDuck tutorial DB   (Docker, port 5435)
 just donors-up               # DonorsChoose tutorial DB (port 5437)
 just chi311-up               # Chicago 311 tutorial DB  (port 5438)
+just allegheny-up            # Allegheny tutorial DB    (port 5442)
 ```
 
 Frontend work lives in `frontend/` (React + Vite): `npm run build` must pass tsc
