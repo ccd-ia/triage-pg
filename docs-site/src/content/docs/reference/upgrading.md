@@ -16,6 +16,19 @@ you replace a model in production.
 
 The sections below list what else changes, newest release first.
 
+## v1.6.8: a very small squared error no longer stops a run
+
+**A squared error too small for float8 counts as 0.** Before, one labeled row
+scored at about 1e-162 or below (but not 0) made PostgreSQL raise
+`value out of range: underflow`. The run stopped at the evaluation step, and
+every retry stopped at the same place. This affected the Brier score, `rmse`,
+`r2`, `rmse_common` and the residual summary. The values of runs that already
+finished do not change.
+
+`triage db upgrade` applies the fix: it adds the function `triage.square()` and
+replaces the metric functions in the database. Installing the release without
+this step leaves the old functions in place.
+
 ## v1.6.7: missing-value flags are features; the target history is stored once per date
 
 **Missing-value flags reach the model.** Every imputation rule except
