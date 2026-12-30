@@ -139,3 +139,19 @@ chi311-down:
 # Clean up Chicago 311 resources (containers, images, volumes — frees the baked data)
 chi311-clean:
     docker compose -f chicago311/docker-compose.yml down --rmi all --remove-orphans --volumes
+
+# Start Allegheny County food inspections tutorial database (build + up)
+allegheny-up:
+    docker compose -f allegheny/docker-compose.yml up -d --build allegheny_db
+
+# psql into the Allegheny database
+allegheny-shell:
+    docker compose -f allegheny/docker-compose.yml exec allegheny_db psql -U allegheny_user -d allegheny
+
+# Stop Allegheny
+allegheny-down:
+    docker compose -f allegheny/docker-compose.yml stop
+
+# Clean up Allegheny resources (containers, images, volumes — frees the baked data)
+allegheny-clean:
+    docker compose -f allegheny/docker-compose.yml down --rmi all --remove-orphans --volumes

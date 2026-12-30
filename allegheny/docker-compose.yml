@@ -1,0 +1,27 @@
+# Allegheny County (Pittsburgh) food facility inspections: tutorial database.
+# Mirrors chicago311/docker-compose.yml. The image bakes the whole 2014-2025 archive.
+
+services:
+  allegheny_db:
+    build:
+      context: ./allegheny_db
+    image: allegheny/db
+    environment:
+      POSTGRES_USER: allegheny_user
+      POSTGRES_PASSWORD: some_password
+      POSTGRES_DB: allegheny
+    volumes:
+      # A named volume, not a host path, so the service needs no `user:` entry.
+      - db-data:/var/lib/postgresql/data
+    ports:
+      # Host port overridable through ALLEGHENY_PG_PORT. Default 5442 follows the other
+      # tutorials (Chicago 311 5438, DirtyDuck 5440, DonorsChoose 5441).
+      - "127.0.0.1:${ALLEGHENY_PG_PORT:-5442}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U allegheny_user -d allegheny"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  db-data:
