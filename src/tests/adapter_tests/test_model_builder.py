@@ -26,7 +26,7 @@ from triage.adapters.cohort import build_cohort
 from triage.adapters.imputation import ImputationPolicy
 from triage.adapters.labels import build_labels
 from triage.adapters.matrix import build_matrix
-from triage.adapters.model import build_model, score_and_evaluate
+from triage.adapters.model import build_model, reject_multiclass, score_and_evaluate
 from triage.adapters.temporal import TemporalConfig
 from triage.derivation import as_uuid
 from triage.profiles.storage import LocalStorage
@@ -709,3 +709,128 @@ def test_evaluation_is_per_as_of_date(db_pool_greenfield, tmp_path):
     assert windowed["n_as_of_dates"] == 2
     assert windowed["window_start"] == TEST_AS_OF
     assert windowed["window_end"] == test_as_of_2
+
+
+# ---------------------------------------------------------------------------------------
+# #84: a classifier fitted on more than two classes is refused instead of being scored as
+# "largest class label against the rest".
+# ---------------------------------------------------------------------------------------
+class _Fitted:
+    def __init__(self, classes):
+        if classes is not None:
+            self.classes_ = classes
+
+
+@pytest.mark.parametrize(
+    ("classes", "problem_type"),
+    [
+        ([0.0, 1.0], "classification"),  # binary
+        ([0.0], "classification"),  # a single-class training split: unchanged
+        (None, "classification"),  # no classes_ (the baseline rankers)
+        ([0.0, 1.0, 2.0], "regression_ranking"),
+        ([0.0, 1.0, 2.0], "regression"),
+        ([0.0, 1.0, 2.0], "survival"),
+        ([0.0, 1.0, 2.0], None),
+    ],
+)
+def test_reject_multiclass_lets_everything_else_through(classes, problem_type):
+    reject_multiclass(_Fitted(classes), problem_type, "pkg.Estimator")
+
+
+def test_reject_multiclass_names_the_problem_type_the_classes_and_the_way_out():
+    with pytest.raises(ValueError) as excinfo:
+        reject_multiclass(_Fitted([0.0, 1.0, 2.0]), "classification", "pkg.Estimator")
+
+    message = str(excinfo.value)
+    assert "problem_type 'classification'" in message
+    assert "pkg.Estimator was fitted on 3 classes (0.0, 1.0, 2.0)" in message
+    assert "binary classification only" in message
+    assert "one experiment per category" in message
+
+
+def _three_class_train_matrix(engine, run_id, storage):
+    """A train matrix whose outcome takes the values 0, 1 and 2.
+
+    The labels are built as ``regression_ranking`` so they pass the label-level check: this
+    is the state a project is in when its labels were built before that check existed.
+    """
+    _seed_source(engine)
+    with engine.connection() as conn:
+        conn.execute("update label_src set outcome = 2.0 where entity_id = 1")
+    cohort = build_cohort(
+        engine,
+        run_id,
+        cohort_query_template=COHORT_QUERY,
+        as_of_dates=[TRAIN_AS_OF, TEST_AS_OF],
+        config={"query": COHORT_QUERY},
+        source_pins={"customers": "v1"},
+    )
+    labels = build_labels(
+        engine,
+        run_id,
+        cohort_artifact_id=cohort,
+        label_query_template=LABEL_QUERY,
+        as_of_dates=[TRAIN_AS_OF, TEST_AS_OF],
+        label_timespans=[LABEL_TIMESPAN],
+        problem_type="regression_ranking",
+        config={"query": LABEL_QUERY},
+        source_pins={"label_src": "v1"},
+    )
+    train, _ = _build_matrices(engine, run_id, cohort, labels, storage)
+    return train
+
+
+def _build_three_class_model(engine, run_id, train, storage, problem_type):
+    return build_model(
+        engine,
+        run_id,
+        train_matrix_result=train,
+        class_path=CLASS_PATH,
+        hyperparameters={"max_depth": 3},
+        random_seed=42,
+        storage=LocalStorage(),
+        storage_root=storage,
+        source_pins=_PINS,
+        problem_type=problem_type,
+    )
+
+
+def test_a_multiclass_classifier_is_rejected_at_fit(db_pool_greenfield, tmp_path):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    storage = str(tmp_path / "store")
+    train = _three_class_train_matrix(engine, run_id, storage)
+
+    with pytest.raises(ValueError, match="fitted on 3 classes") as excinfo:
+        _build_three_class_model(engine, run_id, train, storage, "classification")
+
+    assert "problem_type 'classification'" in str(excinfo.value)
+    assert CLASS_PATH in str(excinfo.value)
+    # Refused before it was registered: no model row, and the artifact is 'failed'.
+    with engine.connection() as conn:
+        n_models = conn.execute("select count(*) as n from triage.models").fetchone()[
+            "n"
+        ]
+        statuses = [
+            r["status"]
+            for r in conn.execute(
+                "select status from triage.artifacts where kind = 'model'"
+            ).fetchall()
+        ]
+    assert n_models == 0
+    assert statuses == ["failed"]
+
+
+def test_a_cached_multiclass_classifier_is_rejected_on_reuse(
+    db_pool_greenfield, tmp_path
+):
+    """A model fitted before the check existed is refused when a run reuses it."""
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    storage = str(tmp_path / "store")
+    train = _three_class_train_matrix(engine, run_id, storage)
+    first = _build_three_class_model(engine, run_id, train, storage, None)
+    assert list(first.estimator.classes_) == [0.0, 1.0, 2.0]
+
+    with pytest.raises(ValueError, match="fitted on 3 classes"):
+        _build_three_class_model(engine, run_id, train, storage, "classification")

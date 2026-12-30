@@ -61,6 +61,9 @@ _SURVIVAL_TYPE = "survival"
 
 _REQUIRED_PLACEHOLDERS = ("{as_of_date}", "{label_timespan}")
 
+# How many distinct outcome values a label error lists.
+_MAX_OUTCOMES_SHOWN = 5
+
 
 def _validate_template(label_query_template: str) -> None:
     for placeholder in _REQUIRED_PLACEHOLDERS:
@@ -102,6 +105,57 @@ def _label_projection(problem_type: str) -> tuple[str, str]:
         "%(label_hash)s, sub.entity_id, %(as_of_date)s,"
         + " cast(%(label_timespan)s as interval), "
         + ", ".join(f"sub.{column}" for column in values),
+    )
+
+
+def _reject_non_binary_labels(db_engine: DictRowPool, label_hash: str) -> None:
+    """Refuse a classification labels artifact whose outcome is not a 0/1 label (#84).
+
+    The ranking spine scores one positive class, and the in-PG metrics read the outcome as
+    0/1: precision@k counts ``outcome > 0`` as the positive, and the base rate is the mean
+    of ``outcome``. Two cases would therefore give wrong numbers without a word:
+
+    * more than two distinct values (a multi-class target): the third value is merged into
+      one of the two sides;
+    * one or two values in another coding (1/2, 0/2, -1/1): the readings above disagree
+      about which rows are positive.
+
+    NULL outcomes are not counted. A label where every row is 0, or every row is 1, passes.
+
+    Raises:
+        ValueError: the artifact's non-null ``outcome`` has more than two distinct values,
+            or a value other than 0 and 1.
+    """
+    with db_engine.connection() as conn:
+        row = conn.execute(
+            "select count(*) as n_values,"
+            + " count(*) filter (where d.outcome not in (0, 1)) as n_not_binary,"
+            + " (array_agg(d.outcome order by d.outcome))[1:%(shown)s] as first_values"
+            + " from (select distinct outcome from triage.labels"
+            + "       where label_hash = %(h)s and outcome is not null) d",
+            {"h": label_hash, "shown": _MAX_OUTCOMES_SHOWN},
+        ).fetchone()
+    # count(*) without GROUP BY always returns one row; the guard is for the type checker.
+    if row is None or row["n_not_binary"] == 0:
+        return
+    n_values = int(row["n_values"])
+    shown = ", ".join(f"{v:g}" for v in row["first_values"])
+    if n_values > _MAX_OUTCOMES_SHOWN:
+        shown += ", …"
+    if n_values > 2:
+        raise ValueError(
+            f"problem_type 'classification': the label query returned {n_values} distinct"
+            + f" outcome values ({shown}) — triage-pg scores binary classification only,"
+            + " and a multi-class target would be scored as the largest class label against"
+            + " the rest. Binarize the label in label_config.query (outcome 1 for the"
+            + " category of interest, 0 otherwise) and run one experiment per category"
+        )
+    raise ValueError(
+        f"problem_type 'classification': the label query returned outcome values ({shown})"
+        + " — a classification outcome must be 0 or 1. The metrics count outcome > 0 as the"
+        + " positive and take the base rate as the mean of outcome, so another coding gives"
+        + " wrong numbers without an error. Write the label as 0/1 in label_config.query,"
+        + " for example `(<condition>)::integer as outcome`"
     )
 
 
@@ -247,6 +301,9 @@ def build_labels(
         # on a table of tens of millions of rows.
         with db_engine.connection() as conn:
             conn.execute("analyze triage.labels")
+        # Fail here, before any matrix or model is built, instead of after the first fit.
+        if problem_type == "classification":
+            _reject_non_binary_labels(db_engine, artifact_id)
         mark_built(
             db_engine,
             artifact_id,

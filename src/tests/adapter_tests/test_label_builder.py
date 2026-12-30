@@ -395,3 +395,139 @@ def test_the_template_check_refuses_a_template_that_ends_in_a_line_comment():
     """The wrapper's closing ``) sub`` would land inside the comment."""
     with pytest.raises(ValueError, match=r"ends inside a '--' comment on line 2"):
         _validate_template(f"select entity_id, outcome from ev\n{_WINDOW} -- window")
+
+
+# #84: the spine scores one positive class, so a classification label with a third value is
+# refused when the labels are built — before any matrix or model.
+def _seed_three_outcomes(pool, values=("1.0", "0.0", "2.0")):
+    """Three entities in the first label window, one outcome literal each."""
+    first, second, third = values
+    with pool.connection() as conn:
+        conn.execute(
+            "create table outcomes_src"
+            " (entity_id bigint, knowledge_date date, outcome double precision)"
+        )
+        conn.execute(
+            "insert into outcomes_src (entity_id, knowledge_date, outcome) values"
+            f" (1, date '2014-02-01', {first}), (2, date '2014-03-01', {second}),"
+            f" (3, date '2014-04-01', {third})"
+        )
+
+
+def _labels_artifact_statuses(pool):
+    with pool.connection() as conn:
+        return [
+            r["status"]
+            for r in conn.execute(
+                "select status from triage.artifacts where kind = 'labels'"
+            ).fetchall()
+        ]
+
+
+def _build_three_outcome_labels(engine, run_id, problem_type):
+    cohort_hash = _build_cohort(engine, run_id)
+    return build_labels(
+        engine,
+        run_id,
+        cohort_artifact_id=cohort_hash,
+        label_query_template=CLASSIFICATION_LABEL_QUERY,
+        as_of_dates=AS_OF_DATES,
+        label_timespans=LABEL_TIMESPANS,
+        problem_type=problem_type,
+        config={"query": CLASSIFICATION_LABEL_QUERY},
+        source_pins={"outcomes_src": "v1"},
+    )
+
+
+def test_a_multiclass_classification_label_is_rejected(db_pool_greenfield):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_three_outcomes(engine)
+
+    with pytest.raises(ValueError) as excinfo:
+        _build_three_outcome_labels(engine, run_id, "classification")
+
+    message = str(excinfo.value)
+    assert "problem_type 'classification'" in message
+    assert "binary classification only" in message
+    assert "3 distinct outcome values (0, 1, 2)" in message
+    assert "one experiment per category" in message
+    assert _labels_artifact_statuses(engine) == ["failed"]
+
+
+@pytest.mark.parametrize("problem_type", ["regression_ranking", "regression"])
+def test_a_many_valued_outcome_builds_for_the_continuous_types(
+    db_pool_greenfield, problem_type
+):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_three_outcomes(engine)
+
+    label_hash = _build_three_outcome_labels(engine, run_id, problem_type)
+
+    with engine.connection() as conn:
+        status = conn.execute(
+            "select status from triage.artifacts where artifact_id = %(h)s",
+            {"h": label_hash},
+        ).fetchone()["status"]
+    assert status == "built"
+
+
+def test_a_null_outcome_is_not_a_third_class(db_pool_greenfield):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_three_outcomes(engine, values=("1.0", "0.0", "null"))
+
+    label_hash = _build_three_outcome_labels(engine, run_id, "classification")
+
+    with engine.connection() as conn:
+        n_rows = conn.execute(
+            "select count(*) as n from triage.labels where label_hash = %(h)s",
+            {"h": label_hash},
+        ).fetchone()["n"]
+    assert n_rows == 3
+
+
+# #84: the metrics read a classification outcome as 0/1 (``outcome > 0`` is the positive, its
+# mean is the base rate), so a two-valued label in another coding is refused as well.
+@pytest.mark.parametrize(
+    ("values", "shown"),
+    [
+        (("1.0", "2.0", "2.0"), "1, 2"),
+        (("0.0", "2.0", "0.0"), "0, 2"),
+        (("-1.0", "1.0", "1.0"), "-1, 1"),
+        (("2.0", "2.0", "2.0"), "2"),
+    ],
+)
+def test_a_classification_label_not_coded_0_1_is_rejected(
+    db_pool_greenfield, values, shown
+):
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_three_outcomes(engine, values=values)
+
+    with pytest.raises(ValueError) as excinfo:
+        _build_three_outcome_labels(engine, run_id, "classification")
+
+    message = str(excinfo.value)
+    assert "problem_type 'classification'" in message
+    assert f"outcome values ({shown})" in message
+    assert "must be 0 or 1" in message
+    assert "label_config.query" in message
+    assert _labels_artifact_statuses(engine) == ["failed"]
+
+
+@pytest.mark.parametrize(
+    "values", [("1.0", "0.0", "1.0"), ("1.0", "1.0", "1.0"), ("0.0", "0.0", "0.0")]
+)
+def test_a_0_1_classification_label_builds_even_with_one_value(
+    db_pool_greenfield, values
+):
+    """A window where every labeled entity has the same outcome is still a valid label."""
+    engine = db_pool_greenfield
+    run_id = _seed_lineage(engine)
+    _seed_three_outcomes(engine, values=values)
+
+    _build_three_outcome_labels(engine, run_id, "classification")
+
+    assert _labels_artifact_statuses(engine) == ["built"]
