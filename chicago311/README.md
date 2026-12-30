@@ -119,3 +119,7 @@ and per-area subset evaluations are one config block each; both worked examples 
 `docs/fairness.md` and `docs/quickstart.md`. A survival variant of this problem
 (time-to-resolution, `problem_type: survival`) ships as
 `example/chicago311/experiment-survival.yaml`.
+
+The grid against pretrained tabular foundation models ships as
+`example/chicago311/experiment-foundation.yaml` (needs `uv sync --extra foundation` and, in
+practice, a GPU).

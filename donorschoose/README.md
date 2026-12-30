@@ -97,6 +97,10 @@ the baked subset the signal is modest (test AUC ≈ 0.58, average-precision ≈ 
 base rate); the teacher/school history features carry far more weight on the full KDD data, where
 43.5% of teachers and 76% of schools have repeat projects.
 
+The grid against pretrained tabular foundation models ships as
+`example/donorschoose/experiment-foundation.yaml` (needs `uv sync --extra foundation` and, in
+practice, a GPU).
+
 ## Inspect + diagnose (after the run)
 
 ```bash

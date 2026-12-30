@@ -194,6 +194,7 @@ grid_config:
     n_estimators: [8]
     max_context_rows: [2000, 10000]
 
+# precision@100_abs decides whether arm 2 wins here (#125), fixed before the first full run.
 evaluation:
   metrics: ['precision@', 'recall@', 'auc_roc', 'average_precision', 'brier']
   thresholds: ['50_abs', '100_abs', '300_abs', '1_pct', '5_pct', '10_pct']
