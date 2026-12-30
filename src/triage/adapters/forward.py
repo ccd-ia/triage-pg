@@ -37,7 +37,7 @@ from triage.adapters.imputation import ImputationPolicy
 from triage.adapters.labels import build_labels
 from triage.adapters.lineage import reconstruct_model_lineage
 from triage.adapters.matrix import build_matrix
-from triage.adapters.model import _load_estimator, score_matrix
+from triage.adapters.model import _load_estimator, reject_multiclass, score_matrix
 from triage.adapters.target_history import lag_label_dates
 from triage.adapters.temporal import TemporalConfig
 from triage.component.catwalk.prediction_ranking import record_predictions
@@ -281,6 +281,8 @@ def predict_forward(
         )
 
         estimator = _load_estimator(lineage.artifact_uri)
+        # A model fitted before the multi-class check existed is still refused (#84).
+        reject_multiclass(estimator, lineage.problem_type)
         # Score against the geometry the estimator was ACTUALLY fitted on, recorded per model
         # at fit time (triage.models.feature_list, migration 0021, #14). NOT
         # train_matrix.feature_names: that is the matrix's BUILD order, and the fit order is the

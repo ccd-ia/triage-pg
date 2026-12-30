@@ -46,6 +46,19 @@ emits a positive-class probability; entities rank by that probability. The score
 time, not baked into training. All three tutorial datasets ship a classification
 config.
 
+A multi-class target is rejected. The spine keeps one score per entity and the
+metrics count `outcome > 0` as the positive, so a target with three or more values
+has no correct reading on it. A classification run stops with an error when the
+labels hold more than two distinct `outcome` values, or when a fitted classifier
+has more than two classes. To rank by one category, write a 0/1 label for that
+category and run one experiment per category.
+
+The outcome must be 0 or 1. A two-valued label in another coding (1/2, 0/2, -1/1)
+is rejected when the labels are built. The metrics read the outcome as 0/1:
+precision@k counts `outcome > 0` as the positive and the base rate is the mean of
+`outcome`, so another coding gives wrong numbers without an error. Cast a
+condition: `(<condition>)::integer as outcome`.
+
 **`regression_ranking`** is the primary mode for continuous targets.
 When the target is a quantity — dollars at risk, days to resolution, demand units —
 but the decision is still "act on the top **k**", you rank by the predicted value

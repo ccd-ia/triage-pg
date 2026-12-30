@@ -82,6 +82,7 @@ __all__ = [
     "score_matrix",
     "ModelResult",
     "ScoreEvaluateResult",
+    "reject_multiclass",
     "MODEL_KIND",
 ]
 
@@ -93,6 +94,8 @@ MODEL_KIND = "model"
 # keep this set documented for the label/key reads below.
 _KEY_COLS = ("entity_id", "as_of_date")
 _LABEL_COLS = ("outcome", "duration", "event_observed")
+# How many class labels the multi-class error lists.
+_MAX_CLASSES_SHOWN = 5
 
 
 #: The estimators that forecast a quantile, by class name: (the hyperparameter that makes it a
@@ -251,6 +254,7 @@ def build_model(
     training_label_timespan: str | None = None,
     source_pins: Mapping[str, str | None] | None = None,
     policy: str = "exact",
+    problem_type: str | None = None,
 ) -> ModelResult:
     """Fit (or reuse) a model from a built train matrix and register it in the artifact DAG.
 
@@ -280,6 +284,10 @@ def build_model(
         source_pins: declared-source → version pins (volatile if unpinned, ADR-0014). Must
             match the train matrix's pins for the model to be cacheable.
         policy: cache lookup policy ('exact' default).
+        problem_type: the experiment's ADR-0010 discriminator. When it is
+            ``'classification'``, a fitted or reloaded estimator with more than two
+            ``classes_`` is refused (:func:`reject_multiclass`, #84). ``None`` skips the
+            check.
 
     Returns:
         A :class:`ModelResult` (model artifact id, ``model_id``, group id/hash, artifact uri,
@@ -335,6 +343,9 @@ def build_model(
             logger.info(
                 f"Model {model_derivation.id[:12]}… already built — reusing (cache hit)"
             )
+            # A model fitted before the multi-class check existed is still refused (#84).
+            cached_estimator = _load_estimator(existing["artifact_uri"], storage)
+            reject_multiclass(cached_estimator, problem_type, class_path)
             record_use(db_engine, run_id, [model_derivation.id])
             return ModelResult(
                 model_artifact_id=model_derivation.id,
@@ -343,7 +354,7 @@ def build_model(
                 model_group_hash=group_hash,
                 artifact_uri=existing["artifact_uri"],
                 feature_names=feature_list,
-                estimator=_load_estimator(existing["artifact_uri"], storage),
+                estimator=cached_estimator,
                 cache_hit=True,
             )
         logger.warning(
@@ -368,6 +379,9 @@ def build_model(
         estimator, x_columns = _fit_estimator(
             train_matrix_result, class_path, hyperparameters, random_seed, storage
         )
+        # Before anything is serialized or registered: a refused model leaves no
+        # triage.models row and no joblib, only a 'failed' artifact (#84).
+        reject_multiclass(estimator, problem_type, class_path)
         # wall-clock fit time (0016): the one per-model cost number a group's members
         # can be contrasted on. Includes the matrix load — the honest train cost.
         train_duration_ms = int((time.perf_counter() - fit_started) * 1000)
@@ -895,14 +909,54 @@ def _existing_model_row(
     return dict(row)
 
 
+def reject_multiclass(
+    estimator: Any, problem_type: str | None, class_path: str | None = None
+) -> None:
+    """Refuse a classifier fitted on more than two classes (#84).
+
+    The ranking spine stores one score per row and the in-PG metrics count ``outcome > 0``
+    as the positive. With three or more classes :func:`_score_column` would keep only the
+    probability of the largest class label and the metrics would compare it with "any class
+    but the smallest" — numbers that describe nothing anyone asked for. A single-class or
+    binary ``classes_`` passes, and so does an estimator without ``classes_``.
+
+    Args:
+        estimator: a fitted estimator.
+        problem_type: the experiment's ADR-0010 discriminator; only ``'classification'``
+            is checked.
+        class_path: the estimator's dotted class path, for the message.
+
+    Raises:
+        ValueError: ``problem_type`` is ``'classification'`` and ``classes_`` has more
+            than two values.
+    """
+    if problem_type != "classification":
+        return
+    classes = getattr(estimator, "classes_", None)
+    if classes is None or len(classes) <= 2:
+        return
+    name = class_path or f"{type(estimator).__module__}.{type(estimator).__name__}"
+    shown = ", ".join(str(c) for c in list(classes)[:_MAX_CLASSES_SHOWN])
+    if len(classes) > _MAX_CLASSES_SHOWN:
+        shown += ", …"
+    raise ValueError(
+        f"problem_type 'classification': {name} was fitted on {len(classes)} classes"
+        + f" ({shown}) — triage-pg scores binary classification only, and a multi-class"
+        + " target would be scored as the largest class label against the rest."
+        + " Binarize the label in label_config.query (outcome 1 for the category of"
+        + " interest, 0 otherwise) and run one experiment per category"
+    )
+
+
 def _score_column(estimator, x):
     """Produce one score per row: P(positive) for classifiers, else the raw prediction.
 
     Classification (``predict_proba``): the positive-class probability — the second column
     when ``classes_`` is binary ``[neg, pos]``, else the column for the largest class label
-    (the conventional positive). Regression and rankers fall back to ``decision_function``
-    then ``predict``. This is the score that feeds the append-only predictions + the in-PG
-    ranking spine (ADR-0010).
+    (the conventional positive). A classification run never reaches this with more than two
+    classes: :func:`reject_multiclass` stops it first (#84). Regression and rankers fall
+    back to ``decision_function`` then ``predict``. This is the score that feeds the
+    append-only predictions + the in-PG ranking spine (ADR-0010).
     """
     import numpy as np
 
