@@ -10,8 +10,8 @@ extra. They are not trained on the matrix: ``fit`` keeps labeled rows as *contex
 * **Memory grows with the context**, so ``max_context_rows`` caps it with a sample that keeps
   the class proportions, and scoring runs in batches of ``predict_batch_rows``. A row's score
   does not depend on the batch it is in.
-* **The class order of the output is the order of first appearance in the context**, not the
-  sorted one. Columns are read by class name.
+* **The class order of the output is not fixed**: the same context gives (1, 0) on the CPU and
+  (0, 1) on an Apple GPU. Columns are read by class name.
 
 ``sdm``'s version enters the model's identity through ``engine_distributions``.
 """
@@ -99,7 +99,8 @@ class _SdmNetwork:
                 self._table(x),
                 target,
                 num_estimators=n_estimators,
-                generator=self._torch.Generator().manual_seed(seed),
+                # sdm draws on the data's device and rejects a generator from another one
+                generator=self._torch.Generator(self.device).manual_seed(seed),
             )
 
     def predict_proba(self, x: np.ndarray) -> np.ndarray:

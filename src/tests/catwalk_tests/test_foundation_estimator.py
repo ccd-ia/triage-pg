@@ -175,28 +175,37 @@ def test_a_missing_library_names_the_extra(monkeypatch):
         _declared_engine_versions(CLASS_PATH)
 
 
+@pytest.mark.parametrize("device", ["cpu", "mps", "cuda"])
 @pytest.mark.parametrize(
     ("model", "size"), [("KumoTabular", "small"), ("TabICLv2", None)]
 )
-def test_the_real_library_accepts_the_calls_and_names_its_classes(model, size):
-    """Untrained weights: the values mean nothing, the contract does. The first context row is
-    positive, so the library lists class 1 first and a positional read would swap the two."""
+def test_the_real_library_accepts_the_calls_and_names_its_classes(model, size, device):
+    """Untrained weights: the values mean nothing, the contract does. The library's
+    column order depends on the device (1, 0 on the CPU and 0, 1 on MPS), so only a read by
+    name is right on both."""
     pytest.importorskip("sdm")
     import torch  # pyright: ignore[reportMissingImports]
 
+    available = {
+        "cpu": True,
+        "mps": torch.backends.mps.is_available(),
+        "cuda": torch.cuda.is_available(),
+    }
+    if not available[device]:
+        pytest.skip(f"no {device} device here")
     rng = np.random.default_rng(0)
     x = rng.normal(size=(60, 5)).astype(np.float32)
     x[::7, 3] = np.nan
     y = np.array([1, 0] * 20)
     torch.manual_seed(0)
-    network = _SdmNetwork(model, size, "cpu", pretrained=False)
+    network = _SdmNetwork(model, size, device, pretrained=False)
     network.fit(x[:40], y, n_estimators=2, seed=1)
 
     proba = network.predict_proba(x[40:])
     assert proba.shape == (20, 2)
     np.testing.assert_allclose(proba.sum(axis=1), 1.0, atol=1e-5)
     raw = network._model.predict(network._table(x[40:])).to_pandas()
-    assert list(raw.columns) == ["1", "0"]
+    assert set(raw.columns) == {"0", "1"}
     np.testing.assert_allclose(proba[:, 1], raw["1"], atol=1e-6)
     parts = [network.predict_proba(x[40:47]), network.predict_proba(x[47:])]
     np.testing.assert_allclose(np.concatenate(parts), proba, atol=1e-5)
