@@ -120,7 +120,9 @@ class TabularFoundationClassifier(BaseEstimator, ClassifierMixin):
         n_estimators: ensemble members, each a different view of the same context.
         max_context_rows: labeled rows kept as context; a larger train matrix is sampled with
             its class proportions kept. ``None`` keeps every row.
-        predict_batch_rows: rows scored per forward pass.
+        predict_batch_rows: rows scored per forward pass. It changes memory, not scores: on an
+            Apple GPU, the large KumoTabular with 2,000 context rows and 198 columns took
+            about 59 GB at 10,000 rows per pass and 20 GB at 1,000, at a similar speed.
         device: ``"auto"`` picks CUDA, then MPS (Apple GPUs), then the CPU.
         random_state: seeds the context sample and the ensemble's views.
     """
@@ -134,7 +136,7 @@ class TabularFoundationClassifier(BaseEstimator, ClassifierMixin):
         size: str | None = None,
         n_estimators: int = 8,
         max_context_rows: int | None = 10_000,
-        predict_batch_rows: int = 10_000,
+        predict_batch_rows: int = 1_000,
         device: str = "auto",
         random_state: int | None = None,
     ):
