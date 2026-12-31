@@ -8,7 +8,8 @@ import subprocess
 import sys
 import textwrap
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional
@@ -1541,13 +1542,25 @@ def retrain_predict_command(
     ),
 ) -> None:
     engine = get_pool(ctx)
-    retrain_and_predict(
-        engine,
-        model_group_id,
-        prediction_date.date(),
-        storage_dir=str(project_path) if project_path is not None else None,
-    )
+    with _needs_estimator():
+        retrain_and_predict(
+            engine,
+            model_group_id,
+            prediction_date.date(),
+            storage_dir=str(project_path) if project_path is not None else None,
+        )
     console.print("[green]Retrain and predict completed.[/green]")
+
+
+@contextmanager
+def _needs_estimator() -> Iterator[None]:
+    """Exit 2 with the reason when the command is asked about an imported model (#84)."""
+    from triage.adapters.import_predictions import NoFittedEstimator
+
+    try:
+        yield
+    except NoFittedEstimator as exc:
+        _plot_fail(str(exc), 2)
 
 
 def _read_cohort_query(path: "Optional[pathlib.Path]") -> Optional[str]:
@@ -1590,13 +1603,14 @@ def predictlist_command(
     ),
 ) -> None:
     engine = get_pool(ctx)
-    predict_forward(
-        engine,
-        model_id,
-        as_of_date.date(),
-        storage_dir=str(project_path) if project_path is not None else None,
-        cohort_query_template=_read_cohort_query(cohort_query),
-    )
+    with _needs_estimator():
+        predict_forward(
+            engine,
+            model_id,
+            as_of_date.date(),
+            storage_dir=str(project_path) if project_path is not None else None,
+            cohort_query_template=_read_cohort_query(cohort_query),
+        )
     console.print("[green]Prediction list generated.[/green]")
 
 
@@ -1636,16 +1650,176 @@ def score_command(
         else datetime.now().date()
     )
     engine = get_pool(ctx)
-    predict_forward(
-        engine,
-        model_id,
-        when,
-        storage_dir=str(project_path) if project_path is not None else None,
-        cohort_query_template=_read_cohort_query(cohort_query),
-    )
+    with _needs_estimator():
+        predict_forward(
+            engine,
+            model_id,
+            when,
+            storage_dir=str(project_path) if project_path is not None else None,
+            cohort_query_template=_read_cohort_query(cohort_query),
+        )
     console.print(
         f"[green]Forward-scored model {model_id} at {when} (append-only).[/green]"
     )
+
+
+def _import_parameters(values: Optional[List[str]]) -> dict[str, Any]:
+    """``--param KEY=VALUE`` pairs. A value is read as YAML: ``3`` is a number, ``small``
+    a text."""
+    parameters: dict[str, Any] = {}
+    for item in values or []:
+        key, separator, raw = item.partition("=")
+        if not separator or not key.strip():
+            raise typer.BadParameter(f"--param {item!r}: write KEY=VALUE")
+        parameters[key.strip()] = yaml.safe_load(raw)
+    return parameters
+
+
+@app.command("import-predictions")
+def import_predictions_command(
+    ctx: typer.Context,
+    source: pathlib.Path = typer.Argument(
+        ...,
+        help="A .parquet file with the columns entity_id, as_of_date and score, or a"
+        " .sql file whose query returns them from the project database (it runs"
+        " read-only). An optional train_end_time column names the split of a row whose"
+        " as_of_date two splits test.",
+    ),
+    model_group: str = typer.Option(
+        ...,
+        "--model-group",
+        "-g",
+        help="Name of the imported model group, one word (KumoRelational-large). It is"
+        " listed as external.NAME.",
+    ),
+    experiment: Optional[str] = typer.Option(
+        None,
+        "--experiment",
+        "-e",
+        help="Hash of the Experiment the scores answer (a prefix is enough). Optional"
+        " with --config.",
+    ),
+    config: Optional[str] = typer.Option(
+        None,
+        "--config",
+        help="The Experiment's config YAML. Its evaluation and bias_config blocks are"
+        " applied as triage run applies them. Without it the problem type's default"
+        " metrics are computed and no bias metrics.",
+    ),
+    run: Optional[str] = typer.Option(
+        None,
+        "--run",
+        help="The Run (id or prefix) whose splits and matrices the scores are"
+        " registered on. Default: the Experiment's latest completed Run.",
+    ),
+    param: Optional[List[str]] = typer.Option(
+        None,
+        "--param",
+        help="KEY=VALUE that describes the external model (its size, its library's"
+        " version). Repeatable. The parameters are the group's hyperparameters:"
+        " other values make another group.",
+    ),
+    require_complete: bool = typer.Option(
+        False,
+        "--require-complete",
+        help="Refuse the file when a Cohort row of an imported date has no score."
+        " Default: the model abstains on such rows and the counts are printed.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Print the result as JSON."),
+) -> None:
+    """Import the test scores of a model triage-pg did not train (#84).
+
+    The scores are registered against an Experiment that already ran: one model group
+    (external.NAME) with one model per split, under a Run of purpose 'import'. They are
+    then evaluated in PostgreSQL on the Experiment's labels, so the leaderboard, audition,
+    the bias metrics and the diagnostics that read scores and labels compare them with
+    the models triage-pg trained. The commands that need the fitted estimator (triage
+    score, retrainpredict, postmodel structure) refuse an imported model.
+
+    Every row must be an (entity_id, as_of_date) of the Experiment's Cohort at a test
+    date. triage-pg cannot check that the external model saw only data knowable before
+    each as_of_date: assigning a row to a split is your claim.
+
+    Importing the same group again appends Predictions (ADR-0006); every reader takes
+    the latest score of a row.
+    """
+    from triage.adapters.import_predictions import (
+        ImportRefused,
+        import_predictions,
+        read_scores,
+    )
+    from triage.adapters.run import experiment_hash_for
+
+    if experiment is None and config is None:
+        raise typer.BadParameter("name the Experiment with --experiment or --config")
+    config_data = load_experiment_config(config) if config is not None else None
+    pool = get_pool(ctx)
+    try:
+        if experiment is not None:
+            with pool.connection() as conn:
+                experiment_hash = _resolve_experiment_hash(conn, experiment)
+        else:
+            experiment_hash = experiment_hash_for(config_data or {})
+        try:
+            result = import_predictions(
+                pool,
+                experiment_hash,
+                model_group,
+                read_scores(pool, source),
+                reference_run_id=run,
+                parameters=_import_parameters(param),
+                experiment_config=config_data,
+                require_complete=require_complete,
+                source=str(source),
+            )
+        except ImportRefused as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+    finally:
+        pool.close()
+
+    if as_json:
+        console.print_json(json.dumps(result.as_json()))
+        return
+    console.print(
+        f"[green]Imported {result.model_type} into experiment"
+        f" {result.experiment_hash[:12]}…:[/green] {len(result.model_ids)} model(s),"
+        f" {result.num_predictions} prediction(s), {result.num_evaluations}"
+        f" evaluation(s), {result.num_bias_metrics} bias row(s). Model group"
+        f" {result.model_group_id}, run {result.run_id[:8]}…, on the splits of run"
+        f" {result.reference_run_id[:8]}…"
+    )
+    table = Table(box=box.SIMPLE_HEAVY)
+    for column in ("Test date", "Train end", "Model", "Scored", "Abstained", "Cohort"):
+        table.add_column(column)
+    for d in result.dates:
+        table.add_row(
+            str(d.as_of_date),
+            str(d.train_end_time),
+            str(d.model_id),
+            str(d.n_scored),
+            str(d.n_abstained),
+            str(d.n_cohort),
+        )
+    console.print(table)
+    if any(d.n_scored < d.n_cohort for d in result.dates):
+        console.print(
+            "[yellow]The file does not score every Cohort row: the group abstains on"
+            " the rest, and its top-k cuts rank fewer rows than the other groups'."
+            f" Compare on the rows all groups scored: triage audition"
+            f" {result.experiment_hash[:12]} --common-rows[/yellow]"
+        )
+    if result.skipped_test_dates:
+        console.print(
+            f"[yellow]{len(result.skipped_test_dates)} test date(s) of the covered"
+            " splits have no row in the file.[/yellow]"
+        )
+    if config is None:
+        console.print(
+            "[dim]No --config: evaluated with the default metric set of the problem"
+            f" type ({json.dumps(result.metric_config)}).[/dim]"
+        )
+    console.print(f"[dim]Next: triage leaderboard {result.experiment_hash[:12]}[/dim]")
 
 
 def _print_feature_columns(config_data: Mapping[str, Any], pattern: str) -> None:

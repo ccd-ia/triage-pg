@@ -116,11 +116,19 @@ def load_estimator(pool: DictRowPool, model_id: int) -> Any:
     """The fitted estimator of a model, from its joblib file.
 
     Raises:
+        NoFittedEstimator: the model was imported (``triage import-predictions``).
         ValueError: the model has no artifact_uri.
     """
+    from triage.adapters.import_predictions import require_estimator
     from triage.adapters.model import _load_estimator
 
     row = _model_row(pool, model_id)
+    require_estimator(
+        model_id,
+        row["model_type"],
+        row["artifact_uri"],
+        "it has no leaves or coefficients to read.",
+    )
     if not row["artifact_uri"]:
         raise ValueError(
             f"model {model_id} has no artifact_uri — its estimator was never stored"
