@@ -1404,6 +1404,7 @@ def run_experiment(
                         training_label_timespan=train_timespan,
                         source_pins=frozen_pins,
                         policy=cache_policy,
+                        problem_type=problem_type,
                     )
                     # as_of_date=None → evaluate at EVERY test as_of_date (WS1).
                     score = score_and_evaluate(

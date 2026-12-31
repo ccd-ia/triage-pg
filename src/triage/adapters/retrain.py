@@ -205,6 +205,7 @@ def retrain(
             training_label_timespan=label_timespan,
             source_pins=pins,
             policy=cache_policy,
+            problem_type=lineage.problem_type,
         )
     except Exception as exc:
         close_run(db_engine, run_id, "failed", error=str(exc))

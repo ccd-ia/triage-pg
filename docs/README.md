@@ -1,6 +1,6 @@
 # triage-pg documentation
 
-> **Tutorials** (DSSG-style case studies) live on the docs site: [tutorials index](https://ccd-ia.github.io/triage-pg/tutorials/) — smoke test · DirtyDuck (both framings) · Chicago 311 · DonorsChoose. Sources: `docs-site/src/content/docs/tutorials/`.
+> **Tutorials** (DSSG-style case studies) live on the docs site: [tutorials index](https://ccd-ia.github.io/triage-pg/tutorials/) — smoke test · DirtyDuck (both framings) · Chicago 311 · DonorsChoose · Allegheny County. Sources: `docs-site/src/content/docs/tutorials/`.
 
 **triage-pg** is a PostgreSQL-native, deliberately simplified fork of DSSG's `triage` for temporal
 ML on tabular public-policy data. It keeps triage's pipeline shape — cohort → features → matrices →
@@ -20,7 +20,7 @@ glossary — use those terms exactly).
 | [problem-types.md](problem-types.md) | The score→rank→evaluate **spine** and the `problem_type` switch — classification / regression-as-ranking / pure regression / survival (ADR-0010). |
 | [baselines.md](baselines.md) | A **metric floor for every problem_type** — the trivial models a real model must beat (Dummy, marginal survival, time-series), the target-history path (ADR-0030), and pinball@τ (migration 0020). |
 
-## Tutorials — three runnable datasets
+## Tutorials — four runnable datasets
 
 Each ships a self-contained Postgres docker (`raw → clean → ontology` init SQL, a baked real-data
 subset) plus a greenfield experiment config. All are early-warning-system (classification) problems;
@@ -32,6 +32,7 @@ geographic/type backlog).
 | **DirtyDuck** ([`../dirtyduck/README.md`](../dirtyduck/README.md), `example/dirtyduck/experiment.yaml`) | Will a food facility fail its next inspection within 6 months? (+ regression/survival/deep-grid variants) | facility attrs + inspection-history child | `just tutorial-up` |
 | **DonorsChoose** ([`../donorschoose/README.md`](../donorschoose/README.md), `example/donorschoose/experiment.yaml`) | Will a posted project fail to be funded within 4 months? | project attrs + resources child + **self-referential teacher/school history** | `just donors-up` |
 | **Chicago 311** ([`../chicago311/README.md`](../chicago311/README.md), `example/chicago311/experiment.yaml`) | Will a filed service request miss the 14-day resolution SLA? | request attrs + **area/type backlog** as-of children | `just chi311-up` |
+| **Allegheny County** ([`../allegheny/README.md`](../allegheny/README.md), `example/allegheny/experiment.yaml`) | Will a food facility have a high-severity violation in a routine inspection within 6 months? | facility category + inspection-history child (violations by severity) | `just allegheny-up` |
 
 Each dataset README has the full end-to-end run recipe (start DB → `alembic upgrade head` into it →
 `triage run`).
