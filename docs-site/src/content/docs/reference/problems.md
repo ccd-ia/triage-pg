@@ -40,8 +40,9 @@ window?" — *will this facility fail an inspection in 6 months? will this
 request take more than 14 days?* The policy team's yes/no question, asked at
 a moment in time.
 
-**Label shape.** One row per entity with a binary `outcome` (0/1). From the
-DirtyDuck config:
+**Label shape.** One row per entity with a binary `outcome` (0/1). The label
+builder refuses any other coding, and a target with more than two values. From
+the DirtyDuck config:
 
 ```sql
 select entity_id,
