@@ -20,7 +20,8 @@ audition, subset evaluations, monitoring, survival).
 | checking a result on a second dataset | [**Allegheny County**](/triage-pg/tutorials/allegheny/) | DirtyDuck's problem in another jurisdiction: ten temporal splits across 2020, and a snapshot table that would leak |
 
 Read them in order for the full course — smoke test, the two observation
-regimes on one dataset, the production surfaces, the three signal regimes —
+regimes on one dataset, the production surfaces, the three signal regimes,
+the same problem in a second jurisdiction —
 or jump to the row that matches you. The
 [onboarding one-pager](/triage-pg/onboarding/) is the
 system-at-a-glance map, and the runbook READMEs in the

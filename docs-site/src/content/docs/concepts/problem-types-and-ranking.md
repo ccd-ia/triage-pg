@@ -43,7 +43,7 @@ end to end with worked configs.
 **`classification`** is the default. The label is a binary `outcome`; the model
 emits a positive-class probability; entities rank by that probability. The score is
 *not* a decision — the top-k cut you act on is a capacity choice made at evaluation
-time, not baked into training. All three tutorial datasets ship a classification
+time, not baked into training. All four tutorial datasets ship a classification
 config.
 
 A multi-class target is rejected. The spine keeps one score per entity and the
