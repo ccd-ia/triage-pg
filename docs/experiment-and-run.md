@@ -93,6 +93,12 @@ source-version pins) and live progress telemetry.
 | change imputation | change the temporal splits (windows, frequencies, horizon) |
 | re-run against a newer data snapshot (version bump) | switch `problem_type` (e.g. classification → survival) |
 | re-run the identical config (a *replay* — §4) | |
+| import the scores of a model trained elsewhere (`triage import-predictions`) | |
+
+An import is a Run too, with `runs.purpose = 'import'`. It builds no matrix and fits nothing: it
+registers one model per split on the matrices of an earlier Run of the Experiment, with no stored
+estimator, and its `plan.attempt` records the file, the group's name and its declared parameters
+under `imported`. The model group is named `external.<NAME>`.
 
 ## 4. Worked examples
 

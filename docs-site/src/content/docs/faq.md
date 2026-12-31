@@ -204,6 +204,30 @@ game — the class path is resolved at train time. See the
 
 ---
 
+## Can triage-pg evaluate a model it did not train?
+
+Yes, if the model gives one score per `(entity_id, as_of_date)`. Run the
+Experiment once with any grid (a baseline is enough), so that its Cohort,
+labels and splits exist. Then import the external model's test scores:
+
+```console
+$ triage import-predictions scores.parquet --experiment <hash> --model-group MyNetwork
+```
+
+The scores become a model group named `external.MyNetwork`, evaluated in
+PostgreSQL on the Experiment's labels, rows and cuts. The leaderboard, audition,
+the bias metrics and the diagnostics that read scores and labels then compare
+it with the models triage-pg trained. Every imported row must belong to the
+Experiment's Cohort at a test date.
+
+triage-pg cannot check how the scores were made. Whether the model used only
+data knowable before each `as_of_date` is for you to guarantee. The commands
+that need the fitted estimator, such as `triage score` and
+`triage postmodel structure`, refuse an imported model. See the
+[CLI tour](/triage-pg/reference/cli/#import-a-model-trained-elsewhere).
+
+---
+
 ## I get `ValueError: Cannot resolve a distribution for estimator module …`
 
 The estimator library's version is part of a model's identity, so triage-pg

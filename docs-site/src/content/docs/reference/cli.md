@@ -341,6 +341,106 @@ storage: /tmp/dirtyduck-run
 Re-running is always safe: artifacts are content-addressed, so unchanged
 stages cache-hit and the run resumes where inputs actually changed.
 
+## Import a model trained elsewhere
+
+Some models cannot be trained by `triage run`: a network trained on its own
+infrastructure, a pretrained relational model that reads the raw tables, a
+policy. Such a model still gives one score per `(entity_id, as_of_date)`, and
+the evaluation reads nothing else. `triage import-predictions` registers those
+scores against an Experiment that already ran, and evaluates them on its
+labels:
+
+```console
+$ triage import-predictions kumo.parquet --experiment 89879f3e5f15 \
+    --model-group KumoRelational --param size=large
+Imported external.KumoRelational into experiment 89879f3e5f15…: 3 model(s), 15 prediction(s),
+18 evaluation(s), 0 bias row(s). Model group 2, run 8d9b4350…, on the splits of run b234fbab…
+
+  Test date    Train end    Model   Scored   Abstained   Cohort
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  2013-07-01   2013-01-01   4       5        0           6
+  2014-01-01   2013-07-01   5       5        0           6
+  2014-07-01   2014-01-01   6       5        0           6
+
+The file does not score every Cohort row: the group abstains on the rest, and its top-k cuts
+rank fewer rows than the other groups'. Compare on the rows all groups scored: triage audition
+89879f3e5f15 --common-rows
+No --config: evaluated with the default metric set of the problem type ({"metrics":
+["precision@", "recall@", "auc_roc", "average_precision"], "thresholds": ["100_abs", "10_pct"]}).
+Next: triage leaderboard 89879f3e5f15
+```
+
+This output is from the six-customer Experiment of the test suite, not from a
+tutorial database. The imported group is then listed beside the trained ones:
+
+```console
+$ triage models 89879f3e5f15
+  Group   Algorithm                Models   Avg ± σ           Max regret   Avg fit   Coverage
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  1       DecisionTreeClassifier   3        1.0000 ± 0.0000   0.0000       0.0s      100.0%
+  2       KumoRelational           3        1.0000 ± 0.0000   0.0000       —         83.3%
+```
+
+**The file.** A `.parquet` file with the columns `entity_id` (integer),
+`as_of_date` (date) and `score`, or a `.sql` file with one SELECT that returns
+them from the project database. The query runs read-only, wrapped as a
+subquery. A null, NaN or infinite score is an abstention: the row gets no
+prediction.
+
+**What it becomes.** One Run of the Experiment with `purpose = 'import'`; one
+model group whose `model_type` is `external.<NAME>` and whose hyperparameters
+are the `--param` pairs; and one model per split, with no stored estimator. A
+row belongs to the split that tests its `as_of_date`. The splits and their
+matrices are those of a reference Run of the Experiment: its latest completed
+Run, or the one `--run` names. When two splits test the same date, add a
+`train_end_time` column that names the split of each row.
+
+**What is checked.** Every row must be an `(entity_id, as_of_date)` of the
+Experiment's Cohort at one of its test dates; a row outside it stops the
+import, and nothing is written. Cohort rows the file does not score are left
+without a prediction: the group abstains on them, its
+[coverage](#coverage-and-comparing-groups-on-the-same-rows) falls below 100%,
+and the table shows the counts. `--require-complete` refuses such a file
+instead.
+
+**What cannot be checked.** triage-pg does not see how the scores were made.
+It cannot verify that the model used only data knowable before each
+`as_of_date`, or that it trained on nothing after the split's train end. When
+you assign a row to a split you assert both.
+
+**The metrics.** With `--config experiment.yaml` the import applies the
+config's `evaluation` and `bias_config` blocks as `triage run` does, and
+refuses a config whose cohort, label or temporal block describes another
+Experiment. Without it, it computes the default metric set of the problem
+type and no bias metrics. Pass the config when the Experiment evaluates at
+its own cuts, or the imported group has no row at them.
+
+**Importing again.** A second import of the same group and parameters appends
+predictions under the same models, and every reader takes the latest score of
+a row. The second file must score every row the first one did. Otherwise the
+import is refused, because the rows it dropped would keep their old score
+and be ranked with the new ones.
+
+**What refuses an imported model.** The commands that need the fitted
+estimator exit with code 2 and say why: `triage score`, `triage predictlist`,
+`triage retrainpredict` and `triage postmodel structure`. An imported group
+has no feature importances. Every other reader works as it does for a trained model:
+the leaderboard, audition, the bias metrics, `model show`, the curves, and
+`postmodel compare`, `compare-rows`, `near-miss`, `prototypes`, `crosstabs`
+and `error-tree`. The last four read features, and for an imported model
+those are the features of the reference Run's test matrix: they describe its
+list in the terms of that Run, whatever the external model itself read.
+
+| Option | What it does |
+|---|---|
+| `--model-group, -g <name>` | The group's name, one word of ASCII letters, digits, `_` and `-`. Required. |
+| `--experiment, -e <hash>` | The Experiment the scores answer. A unique prefix is enough. Optional with `--config`. |
+| `--config <yaml>` | The Experiment's config, for its `evaluation` and `bias_config` blocks. |
+| `--run <id>` | The reference Run. Default: the Experiment's latest completed Run. |
+| `--param KEY=VALUE` | A parameter that describes the model, such as its size or its library's version. Repeatable. Other values make another model group. |
+| `--require-complete` | Refuse the file when a Cohort row of an imported date has no score. |
+| `--json` | The Run, the models and the counts per date as JSON. |
+
 ## Read results
 
 ```console
