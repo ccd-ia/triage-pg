@@ -202,6 +202,14 @@ label_config:
   each missing placeholder is its own error
   (`the label query must contain the {as_of_date} placeholder`,
   `the label query must contain the {label_timespan} placeholder`).
+- **A `classification` outcome must be 0 or 1.** The run stops when the labels
+  are built if `outcome` has more than two distinct values (a multi-class
+  target) or a value other than 0 and 1 (a label coded 1/2, 0/2 or -1/1). NULL
+  is not counted as a value, and a label where every row is 0, or every row is
+  1, is accepted. The metrics read the outcome as 0/1, so another coding would
+  give wrong numbers without an error. The check needs the data, so the label
+  builder makes it, not the config validator. See
+  [problem types](/triage-pg/concepts/problem-types-and-ranking/).
 - Whether you emit `outcome` or `(duration, event_observed)` is enforced
   downstream by the label builder against the declared `problem_type`, not by
   the config validator. Point-in-time correctness — features may use only data
