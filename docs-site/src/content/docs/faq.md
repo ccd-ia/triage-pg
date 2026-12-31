@@ -86,6 +86,18 @@ other unknown key in `label_config` or `cohort_config` is an error. See
 
 ---
 
+## Can I use a target with more than two categories?
+
+Not in one experiment. `problem_type: classification` scores one positive class,
+and the run stops when the labels are built if `outcome` has more than two
+distinct values. Write a 0/1 label for the category you want to rank by, and run
+one experiment per category. A two-valued label must also be coded 0 and 1: a
+label coded 1/2, 0/2 or -1/1 is refused, because the metrics count `outcome > 0`
+as the positive and take the base rate as the mean of `outcome`. See
+[configuration](/triage-pg/reference/configuration/#label_config).
+
+---
+
 ## My run fails with missing history periods.
 
 The message starts `HistoryGapsError: N of M target-history series have missing
