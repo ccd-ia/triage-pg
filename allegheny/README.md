@@ -118,6 +118,10 @@ harder baseline: on the first 100 facilities it has the best average precision (
 against 0.733 for the best model), and the logistic regression passes it only on the top
 10% of the list (0.658 against 0.622) and on AUC.
 
+The grid against pretrained tabular foundation models ships as
+`example/allegheny/experiment-foundation.yaml` (needs `uv sync --extra foundation` and, in
+practice, a GPU).
+
 ## Data decisions
 
 Issue #126 left five points open. Each decision below has the query result behind it. The
