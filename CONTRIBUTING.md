@@ -144,8 +144,8 @@ just typecheck               # basedpyright (a pre-existing error backlog exists
                              #   don't add to it — new code should be clean)
 just serve                   # the dashboard (read views + write surface)
 just docs-site               # Astro Starlight docs site, hot reload
-just tutorial-up             # DirtyDuck tutorial DB   (Docker, port 5435)
-just donors-up               # DonorsChoose tutorial DB (port 5437)
+just tutorial-up             # DirtyDuck tutorial DB   (Docker, port 5440)
+just donors-up               # DonorsChoose tutorial DB (port 5441)
 just chi311-up               # Chicago 311 tutorial DB  (port 5438)
 just allegheny-up            # Allegheny tutorial DB    (port 5442)
 ```

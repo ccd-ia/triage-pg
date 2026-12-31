@@ -41,8 +41,8 @@ precision@k / recall@k are first-class, not afterthoughts.
 ### classification
 The default. The label query emits an integer `outcome` (0/1); the model emits `P(y=1)`; entities
 are ranked by that probability and scored with AUC / precision@k / recall@k / average-precision.
-All three tutorial datasets (DirtyDuck inspections, DonorsChoose funding, Chicago 311 resolution)
-are classification.
+All four tutorial datasets (DirtyDuck inspections, DonorsChoose funding, Chicago 311 resolution,
+Allegheny County inspections) are classification.
 
 ```yaml
 problem_type: classification

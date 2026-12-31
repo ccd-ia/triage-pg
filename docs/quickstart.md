@@ -77,8 +77,9 @@ disparities + τ verdicts; `evaluation.subsets:` evaluates every metric on named
 slices (the subset is the population). Both are identity-neutral: adding them does not
 change the experiment hash.
 
-The other two tutorial datasets work identically: `just tutorial-up` (DirtyDuck food
-inspections, default port 5440 — override with DIRTYDUCK_PG_PORT) and `just donors-up` (DonorsChoose KDD Cup 2014, port 5441), each
+The other three tutorial datasets work identically: `just tutorial-up` (DirtyDuck food
+inspections, default port 5440 — override with DIRTYDUCK_PG_PORT), `just donors-up` (DonorsChoose KDD Cup 2014, port 5441) and
+`just allegheny-up` (Allegheny County food inspections, port 5442), each
 with an `example/<dataset>/experiment.yaml` and a README describing its problem.
 
 ## Path B — your own project (the ADR-0002 lifecycle)
