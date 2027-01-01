@@ -190,6 +190,27 @@ def _import_estimator(class_path: str):
         ) from exc
 
 
+def _declared_engine_versions(class_path: str) -> dict[str, str]:
+    """Versions of the distributions an estimator class lists in ``engine_distributions``.
+
+    ``engine_versions_for`` pins the distribution that provides the class. A triage wrapper
+    around another library is provided by triage-pg, so it declares that library here;
+    otherwise an upgrade of it would reuse models the old version made (ADR-0016).
+    """
+    import importlib.metadata
+
+    versions: dict[str, str] = {}
+    for name in getattr(_import_estimator(class_path), "engine_distributions", ()):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise ImportError(
+                f"{class_path} needs {name}, which is not installed — its version enters"
+                + " the model's identity (ADR-0016)"
+            ) from exc
+    return versions
+
+
 def _canonical_hyperparameters(hyperparameters: Mapping[str, Any]) -> dict[str, Any]:
     """Hyperparameters with sorted keys for stable identity (the derivation hasher
     sorts keys itself, but we materialize a plain dict so the same object enters both
@@ -311,7 +332,10 @@ def build_model(
         # feature_list — otherwise the second subset would cache-hit the first's (wrong-width) model.
         "feature_list": sorted(feature_list),
     }
-    engine_versions = engine_versions_for(MODEL_KIND, class_path)
+    engine_versions = {
+        **engine_versions_for(MODEL_KIND, class_path),
+        **_declared_engine_versions(class_path),
+    }
     model_derivation = derive(
         kind=MODEL_KIND,
         config=model_config,

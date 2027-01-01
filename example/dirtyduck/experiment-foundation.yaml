@@ -1,0 +1,227 @@
+# DirtyDuck: do pretrained tabular foundation models beat the grid? (#125, arms 1 and 2)
+#
+# The cohort, label, splits, features and imputation are experiment.yaml's. Only the grid
+# differs, so every model below reads the same matrices and scores the same rows.
+#
+#   uv sync --extra foundation        # structured-data-models + PyTorch
+#   uv run triage run example/dirtyduck/experiment-foundation.yaml
+#
+# The pretrained weights (KumoTabular: OpenMDW-1.1, TabICLv2: BSD-3-Clause) are downloaded
+# from Hugging Face the first time. Use a GPU: device "auto" picks CUDA, then MPS (Apple),
+# then the CPU, where the large model is slow.
+
+problem_type: classification
+
+# Observation regime (identity-neutral, migration 0019): the label below only exists for
+# facilities that WERE inspected in the window (~55% of the cohort) — the outcome of the
+# rest is unknown, not zero. That is the resource-prioritization / inspections regime.
+# The early-warning twin (experiment-eis.yaml) coalesces no-event to 0 instead.
+task_framing: resource_prioritization
+
+temporal_config:
+  feature_start_time: '2014-01-01'
+  feature_end_time: '2017-07-01'
+  label_start_time: '2015-01-01'
+  label_end_time: '2017-07-01'
+  # Retrain every 6 months — gives us 5 splits
+  model_update_frequency: '6month'
+  # One training row per entity every 6 months
+  training_as_of_date_frequencies: '6month'
+  training_label_timespans: ['6month']
+  # Test: 1 date at the split boundary. '0day' is a deliberate point-in-time teaching
+  # default — it yields exactly ONE evaluation point per model per metric. A deployed
+  # program scores on a cadence and gets one evaluation row-set per as_of_date; see
+  # experiment-cadence.yaml (a runnable twin) and the docs-site reference/evaluation
+  # page for how test_durations × test_as_of_date_frequencies sets that cadence.
+  test_as_of_date_frequencies: '6month'
+  test_durations: '0day'
+  test_label_timespans: ['6month']
+  max_training_histories: '5year'
+
+cohort_config:
+  name: active_facilities
+  query: |
+    select e.entity_id
+    from ontology.entities as e
+    where e.activity_period @> {as_of_date}::date
+
+label_config:
+  name: failed_inspections
+  query: |
+    select
+      entity_id,
+      bool_or(result = 'fail')::integer as outcome
+    from ontology.events
+    where {as_of_date}::date <= date
+      and date < {as_of_date}::date + {label_timespan}
+    group by entity_id
+
+# featurizer ER-graph: facilities are the target entity, inspections are child events.
+# Aggregation windows are ISO-8601 (featurizer format, not timechop format).
+feature_config:
+  target: facilities
+  max_depth: 2
+  intervals:
+    - P1M
+    - P3M
+    - P6M
+
+  entities:
+    - alias: facilities
+      id: entity_id
+      table: ontology.entities
+      # ontology.entities is not a time-series table (no temporal_ix needed for the target
+      # entity itself; featurizer only requires temporal_ix on child event entities).
+      # Direct target-entity categoricals via featurizer v0.4.0 fixed-vocabulary one-hot
+      # (adapter-spec §4 declarative path): featurizer emits deterministic 0/1 columns named
+      # "facilities.<col>=<value>" — already numeric, so the matrix adapter's ordinal encoder
+      # no longer fires on them. role:identifier excludes the restaurant name explicitly
+      # (explicit > silent omission, since featurizer is exhaustive). Vocabularies are the
+      # top values (facility_type top-15 ≈ 96% of entities; the long tail → all-zero "other").
+      variables:
+        facility:
+          type: text
+          role: identifier
+        facility_type:
+          type: categorical
+          role: categorical
+          vocabulary:
+            - "restaurant"
+            - "grocery store"
+            - "school"
+            - "unknown"
+            - "children's services facility"
+            - "bakery"
+            - "daycare (2 - 6 years)"
+            - "daycare above and under 2 years"
+            - "liquor"
+            - "long term care"
+            - "catering"
+            - "mobile food preparer"
+            - "mobile food dispenser"
+            - "daycare combo 1586"
+            - "hospital"
+        zip_code:
+          type: categorical
+          role: categorical
+          vocabulary:
+            - "60647"
+            - "60657"
+            - "60614"
+            - "60611"
+            - "60608"
+            - "60618"
+            - "60622"
+            - "60607"
+            - "60639"
+            - "60625"
+            - "60623"
+            - "60640"
+
+    - alias: inspections
+      id: ~
+      table: ontology.events
+      # 'date' is when the inspection happened = when it became known (knowledge date).
+      temporal_ix: date
+      variables:
+        result:
+          type: categorical
+        risk:
+          type: categorical
+        type:
+          type: categorical
+
+  relationships:
+    - parent:
+        entity: facilities
+        key: entity_id
+      child:
+        entity: inspections
+        key: entity_id
+
+  # Feature groups + mixing strategies (ADR-0023). Optional. Uncomment to expand this ONE
+  # experiment into several RUNS (ADR-0022), one per feature subset, so you can ask "do the
+  # inspection-history features add lift over the facility attributes?". Each strategy combination
+  # becomes a Run sharing this experiment's cohort/labels/splits, so their leaderboards compare
+  # directly. Absent ⇒ one implicit group = all features = one run (today's behaviour).
+  #
+  # feature_groups:
+  #   # group_by source_entity (default) partitions columns by the entity in the feature name:
+  #   # DirtyDuck → {facilities (the facility_type/zip one-hots), inspections (the aggregations)}.
+  #   group_by: source_entity
+  #   strategies: [all, leave-one-out, leave-one-in, all-combinations]
+  #   all_combinations_max_groups: 6   # guard: all-combinations is 2^N-1 runs
+  #   # Or define groups explicitly by glob (overrides group_by) for finer control. Globs are
+  #   # matched against each column's full LABEL as well as its physical name: a name over
+  #   # PostgreSQL's 63-byte cap is hash-truncated from the tail, so a glob aimed past the cut
+  #   # could never match the column (and the hash is unpredictable). The two globs below sit
+  #   # near the front of the name, so they'd survive truncation either way — don't read that
+  #   # as a rule. Check any glob first with:
+  #   #   triage analyze-config experiment.yaml --features '*(inspections.*'
+  #   # Every column must land in exactly one group; unmatched or ambiguous is a loud error.
+  #   # definitions:
+  #   #   facility_attrs:     ["facilities.*"]
+  #   #   inspection_history: ["*(inspections.*"]
+
+grid_config:
+  # ---- arm 1: the models triage-pg already trains
+  'sklearn.ensemble.RandomForestClassifier':
+    n_estimators: [500]
+    max_depth: [5, 10, 50]
+    min_samples_split: [50]
+  'sklearn.ensemble.ExtraTreesClassifier':
+    n_estimators: [500]
+    max_depth: [10, 50]
+  'sklearn.ensemble.GradientBoostingClassifier':
+    n_estimators: [100, 500]
+    max_depth: [3, 5]
+  'triage.component.catwalk.estimators.classifiers.ScaledLogisticRegression':
+    C: [0.01, 1.0]
+    penalty: ['l2']
+    max_iter: [1000]
+  # the floors
+  'sklearn.dummy.DummyClassifier':
+    strategy: ['prior']
+  'triage.component.catwalk.baselines.rankers.BaselineRankMultiFeature':
+    rules:
+      - - feature: 'COUNT(inspections.result)'
+          low_value_high_score: false
+  # ---- arm 2: pretrained models that read the same matrix as context
+  # max_context_rows is a grid axis: how much the score gains from more labeled rows is one
+  # of the questions. A smaller train matrix than the cap is used whole.
+  'triage.component.catwalk.estimators.foundation.TabularFoundationClassifier':
+    model: ['KumoTabular', 'TabICLv2']
+    n_estimators: [8]
+    max_context_rows: [2000, 10000]
+
+# precision@100_abs decides whether arm 2 wins here (#125), fixed before the first full run.
+evaluation:
+  metrics: ['precision@', 'recall@', 'auc_roc', 'average_precision', 'brier']
+  thresholds: ['50_abs', '100_abs', '300_abs', '1_pct', '5_pct', '10_pct']
+
+# Declare the data sources so the derivation DAG can pin them.
+# version_label is static so repeated runs are idempotent (no re-bump on re-run).
+sources:
+  - name: ontology_entities
+    relation: ontology.entities
+    knowledge_date_column: start_time
+    version_label: 'dirtyduck-v1'
+    role: entity
+    type_column: facility_type   # break entity volume out by facility type (Ontology view)
+    description: Active food-service facilities (DirtyDuck tutorial)
+
+  - name: ontology_events
+    relation: ontology.events
+    knowledge_date_column: date
+    version_label: 'dirtyduck-v1'
+    role: event
+    type_column: type            # break event volume out by inspection type (Ontology view)
+    description: Food inspection events with result and violations (DirtyDuck tutorial)
+
+# Imputation: count-like features get zero-fill (default), categoricals get zero.
+# The zero strategy is fit-free (safe on train and test equally).
+imputation_config:
+  count:
+    type: zero_noflag
+  all:
+    type: zero

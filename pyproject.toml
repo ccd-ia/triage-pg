@@ -111,6 +111,11 @@ survival = [
 baselines = [
     "statsmodels>=0.14",
 ]
+# Pretrained tabular foundation models (#125): the study's estimator wraps NVIDIA's
+# structured-data-models, which pulls PyTorch. Alpha, so the minor version is capped.
+foundation = [
+    "structured-data-models>=0.4.0,<0.5",
+]
 oidc = [
     "authlib>=1.7.2",
     "httpx>=0.28.1",

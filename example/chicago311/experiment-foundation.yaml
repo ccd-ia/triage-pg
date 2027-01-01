@@ -1,0 +1,245 @@
+# Chicago 311: do pretrained tabular foundation models beat the grid? (#125, arms 1 and 2)
+#
+# The cohort, label, splits, features and imputation are experiment.yaml's. The grid is the
+# one in example/dirtyduck/experiment-foundation.yaml, so the three databases are comparable.
+#
+#   uv sync --extra foundation        # structured-data-models + PyTorch
+#   uv run triage run example/chicago311/experiment-foundation.yaml
+#
+# The pretrained weights (KumoTabular: OpenMDW-1.1, TabICLv2: BSD-3-Clause) are downloaded
+# from Hugging Face the first time. Use a GPU: device "auto" picks CUDA, then MPS (Apple),
+# then the CPU, where the large model is slow.
+
+problem_type: classification
+
+temporal_config:
+  # Requests run 2019-01..2019-12; closed_date observed well past year-end, so the 14-day label of
+  # the last cohort (filed 2019-12 → as_of 2020-01 → resolves by 2020-01-14) is fully observed.
+  feature_start_time: '2019-01-01'
+  feature_end_time: '2020-01-15'
+  label_start_time: '2019-02-01'   # earliest as_of with a non-empty cohort (requests filed 2019-01)
+  label_end_time: '2020-01-15'
+  # Retrain quarterly → a handful of temporal splits across the year.
+  model_update_frequency: '3month'
+  # One monthly training row per as_of; each request lands in exactly one (cohort masks it there).
+  training_as_of_date_frequencies: '1month'
+  training_label_timespans: ['14day']   # the SLA — also the label-observability horizon for timechop
+  test_as_of_date_frequencies: '1month'
+  test_durations: '0day'                # single point-in-time test as_of per split
+  test_label_timespans: ['14day']
+  max_training_histories: '5year'
+
+cohort_config:
+  name: filed_requests
+  # Requests filed in the month ending at as_of_date (so created_date < as_of_date — point-in-time
+  # safe for the request's own filing-time features under the exclusive as-of boundary).
+  query: |
+    select e.entity_id
+    from ontology.entities as e
+    where e.created_date >= {as_of_date}::date - interval '1 month'
+      and e.created_date <  {as_of_date}::date
+
+label_config:
+  name: slow_resolution
+  # outcome = 1 ("slow", the EWS positive) when the request is not resolved within the SLA window
+  # ({label_timespan}, default 14 days) of its FILING. The SLA is tied to creation, so it is applied
+  # to created_date — not as_of — which keeps the label honest regardless of the monthly grid slack.
+  # The resolution lives in ontology.request_outcome (one row per request, closed_date NULL while
+  # open) — the label source is a separate table precisely so the entity table cannot leak the
+  # future; label queries reach the future explicitly, by this join, or not at all.
+  query: |
+    select
+      e.entity_id,
+      (o.closed_date is null
+       or o.closed_date >= e.created_date + {label_timespan})::int as outcome
+    from ontology.entities as e
+    join ontology.request_outcome as o using (entity_id)
+    where e.created_date >= {as_of_date}::date - interval '1 month'
+      and e.created_date <  {as_of_date}::date
+
+# featurizer ER-graph (ADR-0008). The target entity is the filed REQUEST; two backlog streams hang
+# off it, both joined as-of (knowledge_date < as_of_date) over ontology.events (the filing-event
+# stream — only where/what/when, never resolution):
+#   * area_backlog — events keyed on community_area: recent request volume + type-mix in the same
+#                    neighbourhood (the load signal — busy areas clear work slower).
+#   * type_demand  — events keyed on sr_type: recent demand for the same service citywide-in-subset
+#                    (queue signal — high-demand services back up).
+# Aggregation windows are short (days/weeks) — 311 dynamics move far faster than DonorsChoose funding.
+feature_config:
+  target: requests
+  max_depth: 2
+  intervals:
+    - P7D
+    - P30D
+    - P90D
+
+  # A focused primitive set (like the featurizer examples). The full default set applies
+  # abs/rolling/lag at both child-measure and parent-aggregation level → deeply-nested colliding
+  # names over the count streams (and blows past PostgreSQL's 1664-column limit). Plain aggregations
+  # + identity is exactly what these cross-sectional backlog counts want.
+  aggregations:
+    - count
+    - sum
+    - mean
+    - max
+    - stddev
+  transformations:
+    - identity
+
+  entities:
+    - alias: requests
+      id: entity_id
+      table: ontology.entities
+      # The target entity carries NO temporal_ix (featurizer needs it only on the child event
+      # stream). Filing-time attributes are point-in-time features known AT filing = the decision
+      # point. Low-cardinality categoricals use featurizer v0.4.0 fixed-vocabulary one-hot
+      # (role:categorical + vocabulary) → deterministic numeric "requests.<col>=<value>" 0/1
+      # columns; community_area is left numeric (only three values — a clean fixed effect).
+      variables:
+        sr_type:
+          type: categorical
+          role: categorical
+          vocabulary:
+            - "Weed Removal Request"
+            - "Street Light Out Complaint"
+            - "Pothole in Street Complaint"
+            - "Graffiti Removal Request"
+            - "Rodent Baiting/Rat Complaint"
+        owner_department:
+          type: categorical
+          role: categorical
+          vocabulary:
+            - "Streets and Sanitation"
+            - "CDOT - Department of Transportation"
+        origin:
+          type: categorical
+          role: categorical
+          vocabulary:
+            - "Phone Call"
+            - "Mass Entry"
+            - "Internet"
+            - "Mobile Device"
+            - "Alderman's Office"
+        # NOTE: community_area is the area_backlog JOIN KEY, so it must NOT also be a declared
+        # variable here (featurizer would emit an ambiguous reference, exactly as a parent key that
+        # doubles as a feature). The neighbourhood fixed effect comes in via `ward` (finer geography,
+        # not a join key) plus the area_backlog aggregations.
+        ward:
+          type: numeric
+        created_day_of_week:
+          type: numeric
+        created_hour:
+          type: numeric
+        created_month:
+          type: numeric
+
+    - alias: area_backlog
+      id: ~                         # keyless child: filing events, aggregated only (count + type-mix)
+      table: ontology.events
+      # 'date' = the request's created_date (filing) = its knowledge date → point-in-time-safe.
+      temporal_ix: date
+      variables:
+        sr_type:
+          type: categorical
+
+    - alias: type_demand
+      id: ~
+      table: ontology.events
+      temporal_ix: date
+      # No measure variables: sr_type is this child's JOIN KEY (declaring it again would emit an
+      # ambiguous "sr_type, sr_type as sr_type"), and the signal we want is purely the recent COUNT
+      # of same-type requests — which featurizer emits from the temporal_ix (COUNT(type_demand.date)).
+      variables: {}
+
+  relationships:
+    # area_backlog: how busy is this request's neighbourhood right now?
+    - parent:
+        entity: requests
+        key: community_area
+      child:
+        entity: area_backlog
+        key: community_area
+    # type_demand: how much of this service type is being requested right now? Keyed on
+    # sr_short_code (1:1 with sr_type) so the demand grouping matches the sr_type feature without
+    # sr_type doubling as both a join key and a one-hot column.
+    - parent:
+        entity: requests
+        key: sr_short_code
+      child:
+        entity: type_demand
+        key: sr_short_code
+
+  # Feature groups + mixing strategies (ADR-0023). Optional. Uncomment to fan this ONE experiment
+  # out into several RUNS (ADR-0022) — one per feature subset — e.g. "do the area/type backlog
+  # features add lift over the request's own attributes?". group_by source_entity partitions columns
+  # by the entity in the feature name → {requests, area_backlog, type_demand}. Absent ⇒ one implicit
+  # group = all features = one run.
+  #
+  # feature_groups:
+  #   group_by: source_entity
+  #   strategies: [all, leave-one-out, leave-one-in]
+  #   all_combinations_max_groups: 3
+
+grid_config:
+  # ---- arm 1: the models triage-pg already trains
+  'sklearn.ensemble.RandomForestClassifier':
+    n_estimators: [500]
+    max_depth: [5, 10, 50]
+    min_samples_split: [50]
+  'sklearn.ensemble.ExtraTreesClassifier':
+    n_estimators: [500]
+    max_depth: [10, 50]
+  'sklearn.ensemble.GradientBoostingClassifier':
+    n_estimators: [100, 500]
+    max_depth: [3, 5]
+  'triage.component.catwalk.estimators.classifiers.ScaledLogisticRegression':
+    C: [0.01, 1.0]
+    penalty: ['l2']
+    max_iter: [1000]
+  # the floors
+  'sklearn.dummy.DummyClassifier':
+    strategy: ['prior']
+  'triage.component.catwalk.baselines.rankers.BaselineRankMultiFeature':
+    rules:
+      - - feature: 'COUNT(area_backlog.date)'
+          low_value_high_score: false
+  # ---- arm 2: pretrained models that read the same matrix as context
+  # max_context_rows is a grid axis: how much the score gains from more labeled rows is one
+  # of the questions. A smaller train matrix than the cap is used whole.
+  'triage.component.catwalk.estimators.foundation.TabularFoundationClassifier':
+    model: ['KumoTabular', 'TabICLv2']
+    n_estimators: [8]
+    max_context_rows: [2000, 10000]
+
+# Each split tests about 2,900 requests, so 300_abs is close to the top 10%.
+# precision@300_abs decides whether arm 2 wins here (#125), fixed before the first full run.
+evaluation:
+  metrics: ['precision@', 'recall@', 'auc_roc', 'average_precision', 'brier']
+  thresholds: ['100_abs', '300_abs', '1_pct', '5_pct', '10_pct']
+
+# Declare the data sources so the derivation DAG can pin them (version_label static ⇒ idempotent re-runs).
+sources:
+  - name: ontology_entities
+    relation: ontology.entities
+    knowledge_date_column: created_date
+    version_label: 'chicago311-v1'
+    role: entity
+    type_column: sr_type          # break entity volume out by request type (Ontology view)
+    description: Filed 311 service requests — the target entity (Chicago 311, 2019 subset)
+
+  - name: ontology_events
+    relation: ontology.events
+    knowledge_date_column: date
+    version_label: 'chicago311-v1'
+    role: event
+    type_column: sr_type          # break event volume out by request type (Ontology view)
+    description: Filing events (location/type/date) — the backlog child stream (Chicago 311)
+
+# Imputation: count-like features get zero-fill (default), everything else gets zero. The zero
+# strategy is fit-free (identical on train and test → no leakage). Backlog counts over an area/type
+# with no recent requests legitimately impute to zero ("no recent load").
+imputation_config:
+  count:
+    type: zero_noflag
+  all:
+    type: zero
