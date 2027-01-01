@@ -53,6 +53,15 @@ labels hold more than two distinct `outcome` values, or when a fitted classifier
 has more than two classes. To rank by one category, write a 0/1 label for that
 category and run one experiment per category.
 
+Multi-class is not a fifth problem type, and it is not planned: the decision and
+its reasons are in
+[`.out-of-scope/multi-class.md`](https://github.com/ccd-ia/triage-pg/blob/main/.out-of-scope/multi-class.md).
+The question such a target raises is which entities are most likely to end in one
+category, and a binary experiment per category answers it. A multi-class model
+trained outside triage-pg can be evaluated the same way: import the probability of
+each category as the score of a model group in that category's experiment, with
+[`triage import-predictions`](/triage-pg/reference/cli/#import-a-model-trained-elsewhere).
+
 The outcome must be 0 or 1. A two-valued label in another coding (1/2, 0/2, -1/1)
 is rejected when the labels are built. The metrics read the outcome as 0/1:
 precision@k counts `outcome > 0` as the positive and the base rate is the mean of

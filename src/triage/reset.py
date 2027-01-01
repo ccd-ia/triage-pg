@@ -94,6 +94,16 @@ _SCOPED_DELETES: tuple[tuple[str, LiteralString], ...] = (
 
 RESULT_TABLES: tuple[str, ...] = tuple(table for table, _ in _SCOPED_DELETES)
 
+#: The tables whose rows are computed from a model's Predictions: its evaluations, its bias
+#: rows and its persisted diagnostics. When a model's scores are replaced (a second import
+#: of a model group, :mod:`triage.adapters.import_predictions`) these rows describe scores
+#: that are no longer current. Not the Predictions, and not what a fit persists.
+SCORE_DERIVED_TABLES: tuple[str, ...] = tuple(
+    table
+    for table, scope in _SCOPED_DELETES
+    if scope == _BY_MODEL and table not in ("models", "feature_importances")
+)
+
 # Artifacts a scoped reset may delete: those its runs used or built, minus everything a
 # surviving run or a surviving artifact still reaches upstream (ADR-0017's liveness rule).
 _SCOPED_ARTIFACTS_SQL = """

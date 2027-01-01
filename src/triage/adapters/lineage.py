@@ -221,18 +221,33 @@ def reconstruct_model_lineage(
             recovered — otherwise the experiment's ``problem_type`` is used.
 
     Raises:
+        NoFittedEstimator: the model was imported (``triage import-predictions``); it has
+            no estimator to score with or to refit.
         ValueError: the model, its artifact, its train matrix, or its cohort/labels parents
             are missing, or the problem_type cannot be resolved and no override was given.
     """
+    from triage.adapters.import_predictions import require_estimator
+
     with db_engine.connection() as conn:
         model_row = conn.execute(
-            "select model_id, model_hash, model_group_id, run_id,"
-            + " train_matrix_uuid, artifact_uri, random_seed, feature_list"
-            + " from triage.models where model_id = %(mid)s",
+            "select m.model_id, m.model_hash, m.model_group_id, m.run_id,"
+            + " m.train_matrix_uuid, m.artifact_uri, m.random_seed, m.feature_list,"
+            + " mg.model_type"
+            + " from triage.models m"
+            + " join triage.model_groups mg on mg.model_group_id = m.model_group_id"
+            + " where m.model_id = %(mid)s",
             {"mid": model_id},
         ).fetchone()
     if model_row is None:
         raise ValueError(f"no triage.models row for model_id {model_id}")
+    # Forward scoring and retraining are the two callers; neither can start from scores.
+    require_estimator(
+        model_id,
+        model_row["model_type"],
+        model_row["artifact_uri"],
+        "triage-pg can neither score a new as_of_date with it nor refit it. Score"
+        " the date outside triage-pg.",
+    )
     if model_row["train_matrix_uuid"] is None:
         raise ValueError(
             f"model {model_id} has no train_matrix_uuid — cannot recover its feature config"

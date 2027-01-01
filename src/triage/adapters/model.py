@@ -79,6 +79,7 @@ logger = get_logger(__name__)
 __all__ = [
     "build_model",
     "score_and_evaluate",
+    "evaluate_dates",
     "score_matrix",
     "ModelResult",
     "ScoreEvaluateResult",
@@ -976,6 +977,56 @@ def _score_column(estimator, x):
     return np.asarray(estimator.predict(x)).ravel()
 
 
+def evaluate_dates(
+    db_engine: DictRowPool,
+    model_id: int,
+    eval_dates: Sequence[Any],
+    label_timespan: str,
+    *,
+    split_kind: str = "test",
+    metric_config: Mapping[str, Any],
+    subset_hashes: Sequence[str] = ("",),
+    bias_parameter: str | None = None,
+    bias_ref_groups: Mapping[str, str] | None = None,
+    bias_tau: float = 0.8,
+) -> tuple[int, int]:
+    """Evaluate a model's stored predictions at each date, in PostgreSQL (ADR-0007).
+
+    One ``triage.evaluate_model`` call per date and subset (``''`` is the full cohort), and
+    one ``triage.compute_bias_metrics`` call per date when ``bias_parameter`` is given. The
+    scored test matrix (:func:`score_and_evaluate`) and an import of scores
+    (:mod:`triage.adapters.import_predictions`) both evaluate through here.
+
+    Returns:
+        The evaluation rows and the bias rows written.
+    """
+    num_evaluations = 0
+    num_bias = 0
+    for eval_date in eval_dates:
+        for subset_hash in subset_hashes:
+            num_evaluations += evaluate_in_db(
+                db_engine,
+                model_id,
+                eval_date,
+                label_timespan,
+                split_kind=split_kind,
+                metric_config=metric_config,
+                subset_hash=subset_hash,
+            )
+        if bias_parameter:
+            num_bias += compute_bias_in_db(
+                db_engine,
+                model_id,
+                eval_date,
+                label_timespan,
+                bias_parameter,
+                split_kind=split_kind,
+                ref_groups=dict(bias_ref_groups or {}),
+                tau=bias_tau,
+            )
+    return num_evaluations, num_bias
+
+
 def score_and_evaluate(
     db_engine: DictRowPool,
     model_id: int,
@@ -1071,39 +1122,18 @@ def score_and_evaluate(
             eval_dates: list[Any] = [as_of_date]
         else:
             eval_dates = sorted({row["as_of_date"] for row in scores})
-        num_evaluations = 0
-        num_bias = 0
-        for eval_date in eval_dates:
-            num_evaluations += evaluate_in_db(
-                db_engine,
-                model_id,
-                eval_date,
-                label_timespan,
-                split_kind=split_kind,
-                metric_config=cfg,
-                subset_hash=subset_hash,
-            )
-            for extra_subset in subset_hashes:
-                num_evaluations += evaluate_in_db(
-                    db_engine,
-                    model_id,
-                    eval_date,
-                    label_timespan,
-                    split_kind=split_kind,
-                    metric_config=cfg,
-                    subset_hash=extra_subset,
-                )
-            if compute_bias:
-                num_bias += compute_bias_in_db(
-                    db_engine,
-                    model_id,
-                    eval_date,
-                    label_timespan,
-                    bias_parameter,
-                    split_kind=split_kind,
-                    ref_groups=dict(bias_ref_groups or {}),
-                    tau=bias_tau,
-                )
+        num_evaluations, num_bias = evaluate_dates(
+            db_engine,
+            model_id,
+            eval_dates,
+            label_timespan,
+            split_kind=split_kind,
+            metric_config=cfg,
+            subset_hashes=(subset_hash, *subset_hashes),
+            bias_parameter=bias_parameter if compute_bias else None,
+            bias_ref_groups=bias_ref_groups,
+            bias_tau=bias_tau,
+        )
     except Exception:
         logger.error(
             f"score_and_evaluate failed for model_id={model_id}"
