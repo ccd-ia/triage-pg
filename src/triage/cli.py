@@ -1664,14 +1664,14 @@ def score_command(
 
 
 def _import_parameters(values: Optional[List[str]]) -> dict[str, Any]:
-    """``--param KEY=VALUE`` pairs. A value is read as YAML: ``3`` is a number, ``small``
-    a text."""
+    """``--param KEY=VALUE`` pairs. A value is kept as the text written: read as a number,
+    the versions ``3.10`` and ``3.1`` would be one value, and one model group."""
     parameters: dict[str, Any] = {}
     for item in values or []:
         key, separator, raw = item.partition("=")
         if not separator or not key.strip():
             raise typer.BadParameter(f"--param {item!r}: write KEY=VALUE")
-        parameters[key.strip()] = yaml.safe_load(raw)
+        parameters[key.strip()] = raw
     return parameters
 
 
@@ -1716,8 +1716,8 @@ def import_predictions_command(
         None,
         "--param",
         help="KEY=VALUE that describes the external model (its size, its library's"
-        " version). Repeatable. The parameters are the group's hyperparameters:"
-        " other values make another group.",
+        " version). Repeatable. The value is kept as text. The parameters are the"
+        " group's hyperparameters: other values make another group.",
     ),
     require_complete: bool = typer.Option(
         False,
@@ -1741,7 +1741,9 @@ def import_predictions_command(
     each as_of_date: assigning a row to a split is your claim.
 
     Importing the same group again appends Predictions (ADR-0006); every reader takes
-    the latest score of a row.
+    the latest score of a row. The file must score every row the group already holds,
+    and what was computed from the earlier scores is deleted. A failed import writes
+    nothing but its failed Run.
     """
     from triage.adapters.import_predictions import (
         ImportRefused,
@@ -1808,6 +1810,12 @@ def import_predictions_command(
             " the rest, and its top-k cuts rank fewer rows than the other groups'."
             f" Compare on the rows all groups scored: triage audition"
             f" {result.experiment_hash[:12]} --common-rows[/yellow]"
+        )
+    if result.num_stale_rows_removed:
+        console.print(
+            f"[yellow]Deleted {result.num_stale_rows_removed} evaluation, bias and"
+            " diagnostic row(s) computed from the group's earlier scores. Run the"
+            " postmodel commands again for the new ones.[/yellow]"
         )
     if result.skipped_test_dates:
         console.print(

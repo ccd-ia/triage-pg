@@ -22,6 +22,11 @@ What an import is
   for evaluation (``triage.population_ranks``, ``triage.label_source``).
 * **No estimator.** ``models.artifact_uri`` is null. The commands that need the fitted
   estimator refuse the model and say why (:func:`require_estimator`).
+* **One Experiment.** The model's identity holds the Experiment's hash beside the group's
+  name, its parameters and the split's train matrix. Two Experiments can share matrices
+  (the same problem written in two forms), and each must keep its own imported models
+  (ADR-0022, ADR-0037). A model stays with the Run that first imported it: a later import
+  is recorded as a use of it (``triage.run_artifacts``), as a cache hit is.
 
 What triage-pg checks, and what it cannot
 -----------------------------------------
@@ -37,7 +42,12 @@ train end. Assigning a row to a split is the importer's claim.
 
 Importing the same group again appends Predictions with a later ``scored_at`` under the same
 models (ADR-0006); every reader takes the latest score per row. The second file must score
-every row the first one did, or the old and new scores would be ranked together.
+every row the group's models already hold, at every date and in every split, or the old and
+new scores would be ranked together. The rows computed from the earlier scores (evaluations,
+bias rows, persisted diagnostics) are deleted, and the new scores are evaluated.
+
+Everything an import writes, but its Run row, is one transaction: an import that fails
+leaves a failed Run and nothing else.
 """
 
 from __future__ import annotations
@@ -46,19 +56,21 @@ import json
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Any, LiteralString, cast
+from typing import Any, LiteralString, NamedTuple, cast
 
 import polars as pl
+from psycopg import Connection, sql
+from psycopg.rows import DictRow
 
 from triage.adapters.bias import ingest_protected_groups, validate_bias_config
 from triage.adapters.model import (
     MODEL_KIND,
     _canonical_hyperparameters,
-    _insert_model_row,
     _model_group_hash,
     _reconstruct_derivation,
     _select_or_insert_model_group,
@@ -76,12 +88,12 @@ from triage.artifacts import (
     _notify_run_progress,
     begin_artifact,
     mark_built,
-    mark_failed,
     record_use,
 )
 from triage.component.catwalk.prediction_ranking import record_predictions
-from triage.derivation import Derivation, derive
+from triage.derivation import Derivation, as_uuid, derive
 from triage.logging import get_logger
+from triage.reset import SCORE_DERIVED_TABLES
 from triage.util.db import DictRowPool, returned_row
 from triage.util.sql import subquery_template_error
 
@@ -191,6 +203,7 @@ class ImportResult:
     num_bias_metrics: int
     metric_config: dict[str, Any]
     skipped_test_dates: list[date]
+    num_stale_rows_removed: int = 0
 
     def as_json(self) -> dict[str, Any]:
         """The result with its dates as ISO strings."""
@@ -231,7 +244,8 @@ def read_scores(db_engine: DictRowPool, source: Path) -> pl.DataFrame:
             ).fetchall()
         if not rows:
             raise ImportRefused(f"the query in {source} returned no rows")
-        return pl.DataFrame([dict(row) for row in rows])
+        # every row, not the first hundred: a score can be null for long, then a number
+        return pl.DataFrame([dict(row) for row in rows], infer_schema_length=None)
     raise ImportRefused(
         f"{source}: expected a .parquet file, or a .sql file whose query returns"
         " entity_id, as_of_date, score"
@@ -546,9 +560,12 @@ def _cohort_check(
 
 
 def _dropped_by_reimport(
-    db_engine: DictRowPool, model_hash: str, scored: pl.DataFrame
+    db_engine: DictRowPool, model_hash: str, scored: pl.DataFrame | None
 ) -> int:
-    """Rows an earlier import of this model scored, at these dates, that ``scored`` lacks."""
+    """Rows this model already holds a score for, at any date, that ``scored`` lacks.
+
+    ``None`` is a split the file leaves out: every row the model holds is dropped.
+    """
     with db_engine.connection() as conn:
         return returned_row(
             conn.execute(
@@ -556,17 +573,15 @@ def _dropped_by_reimport(
                 "   select distinct p.entity_id, p.as_of_date"
                 "   from triage.predictions p"
                 "   join triage.models m on m.model_id = p.model_id"
-                "   where m.model_hash = %(h)s and p.split_kind = 'test'"
-                "     and p.as_of_date = any(%(dates)s)) old"
+                "   where m.model_hash = %(h)s and p.split_kind = 'test') old"
                 " where not exists ("
                 "   select 1 from unnest(%(e)s::bigint[], %(d)s::date[])"
                 "            as s(entity_id, as_of_date)"
                 "   where s.entity_id = old.entity_id and s.as_of_date = old.as_of_date)",
                 {
                     "h": model_hash,
-                    "dates": sorted(set(scored.get_column("as_of_date").to_list())),
-                    "e": scored.get_column("entity_id").to_list(),
-                    "d": scored.get_column("as_of_date").to_list(),
+                    "e": [] if scored is None else scored["entity_id"].to_list(),
+                    "d": [] if scored is None else scored["as_of_date"].to_list(),
                 },
             ).fetchone()
         )["n"]
@@ -655,6 +670,7 @@ def _experiment_evaluation(
 
 def _checked_splits(
     db_engine: DictRowPool,
+    experiment_hash: str,
     frame: pl.DataFrame,
     splits: Sequence[Split],
     model_type: str,
@@ -663,25 +679,29 @@ def _checked_splits(
 ) -> list[_SplitImport]:
     """The file's rows per split, after every check that reads the database.
 
-    Nothing is written here, so a refused import leaves no row behind.
+    Nothing is written here, so a refused import leaves no row behind. Every split of the
+    reference Run is visited, the ones the file leaves out included: a model of the group
+    that already holds scores there would keep them.
 
     Raises:
         ImportRefused: a row outside the Cohort, a Cohort row without a score under
             ``require_complete``, or rows of an earlier import the file no longer scores.
     """
-    by_end = {s.train_end_time: s for s in splits}
+    rows_of = {
+        train_end: rows
+        for (train_end,), rows in frame.partition_by(_TRAIN_END, as_dict=True).items()
+    }
     checked: list[_SplitImport] = []
     dropped = 0
-    for (train_end,), rows in sorted(
-        frame.partition_by(_TRAIN_END, as_dict=True).items()
-    ):
-        split = by_end[train_end]
-        cohort_sizes = _cohort_check(db_engine, split, rows)
+    for split in splits:
+        # The Experiment is part of the identity: two Experiments can share a train matrix,
+        # and each keeps its own imported models (ADR-0022, ADR-0037).
         model_config = {
             "class_path": model_type,
             "hyperparameters": dict(declared),
             "feature_list": [],
             "imported": True,
+            "experiment_hash": experiment_hash,
         }
         # No engine version: no engine of triage-pg's computed these scores (ADR-0016). The
         # external library's version enters identity only when declared as a parameter.
@@ -695,6 +715,11 @@ def _checked_splits(
             ],
             source_pins=split.source_pins,
         )
+        rows = rows_of.get(split.train_end_time)
+        if rows is None:
+            dropped += _dropped_by_reimport(db_engine, derivation.id, None)
+            continue
+        cohort_sizes = _cohort_check(db_engine, split, rows)
         item = _SplitImport(split, rows, cohort_sizes, derivation, model_config)
         scored = item.scored
         if require_complete:
@@ -706,15 +731,14 @@ def _checked_splits(
                         f"{missing} of the {n_cohort} Cohort row(s) at {as_of_date} have"
                         " no score in the file (--require-complete)"
                     )
-        if scored.height:
-            dropped += _dropped_by_reimport(db_engine, derivation.id, scored)
+        dropped += _dropped_by_reimport(db_engine, derivation.id, scored)
         checked.append(item)
     if dropped:
         raise ImportRefused(
-            f"{dropped} row(s) that an earlier import of {model_type} scored are absent"
-            " from this file: they would keep the score of the earlier import and be"
-            " ranked with the new ones. Score every row the earlier file scored, or"
-            " import under another --model-group name"
+            f"{dropped} row(s) that an earlier import of {model_type} scored have no"
+            " score in this file: they would keep the score of the earlier import and"
+            " be ranked with the new ones. Score every row the earlier file scored, at"
+            " every date, or import under another --model-group name"
         )
     return checked
 
@@ -734,20 +758,40 @@ def _open_run(db_engine: DictRowPool, experiment_hash: str, profile: str) -> str
     return run_id
 
 
-def _register_split(
-    db_engine: DictRowPool,
-    run_id: str,
-    model_group_id: int,
-    item: _SplitImport,
-    evaluation: _Evaluation,
-    subset_hashes: Sequence[str],
-) -> tuple[int, int, int, int]:
-    """Write one split: its model, its Predictions and their evaluation.
+class _OneTransaction:
+    """One open connection, offered as the pool the adapters take.
+
+    The model, Prediction and evaluation writers each open ``pool.connection()`` and commit
+    on leaving it. Handed this instead, they all write on the import's own connection, so
+    the import commits once, or not at all.
+    """
+
+    def __init__(self, conn: Connection[DictRow]) -> None:
+        self._conn = conn
+
+    @contextmanager
+    def connection(self) -> Iterator[Connection[DictRow]]:
+        yield self._conn
+
+
+def _model_of(
+    db_engine: DictRowPool, run_id: str, model_group_id: int, item: _SplitImport
+) -> tuple[int, bool]:
+    """The split's imported model, registered when it is new.
+
+    An existing model keeps its row as it is, ``run_id`` included: it stays with the Run
+    that first imported it (ADR-0037), and this Run is recorded as a use of it.
 
     Returns:
-        The model id, and the Predictions, evaluation rows and bias rows written.
+        The model id, and whether an earlier import had registered it.
     """
     split, derivation = item.split, item.derivation
+    select = "select model_id from triage.models where model_hash = %(h)s"
+    with db_engine.connection() as conn:
+        existing = conn.execute(select, {"h": derivation.id}).fetchone()
+    if existing is not None:
+        return existing["model_id"], True
+
     begin_artifact(
         db_engine,
         derivation,
@@ -757,25 +801,72 @@ def _register_split(
         run_id=run_id,
         parents=[split.train_matrix_artifact_id],
     )
-    try:
-        model_id = _insert_model_row(
-            db_engine,
-            model_artifact_id=derivation.id,
-            model_group_id=model_group_id,
-            run_id=run_id,
-            train_matrix_artifact_id=split.train_matrix_artifact_id,
-            train_end_time=split.train_end_time,
-            training_label_timespan=split.training_label_timespan,
-            artifact_uri=None,
-            model_size_bytes=None,
-            random_seed=None,
-            feature_list=[],
-            artifact_format=None,
+    with db_engine.connection() as conn:
+        conn.execute(
+            "insert into triage.models"
+            " (model_group_id, model_hash, run_id, train_matrix_uuid, train_end_time,"
+            "  training_label_timespan, artifact_format, feature_list)"
+            " values (%(group)s, %(h)s, %(run)s, %(train)s, %(train_end)s,"
+            "  cast(%(timespan)s as interval), null, '{}')"
+            # a concurrent import of the same model wins: its row is read below, unchanged
+            " on conflict (model_hash) do nothing",
+            {
+                "group": model_group_id,
+                "h": derivation.id,
+                "run": run_id,
+                "train": as_uuid(split.train_matrix_artifact_id),
+                "train_end": split.train_end_time,
+                "timespan": split.training_label_timespan,
+            },
         )
-        mark_built(db_engine, derivation.id, kind=MODEL_KIND, run_id=run_id)
-    except Exception:
-        mark_failed(db_engine, derivation.id, kind=MODEL_KIND, run_id=run_id)
-        raise
+        model_id = returned_row(conn.execute(select, {"h": derivation.id}).fetchone())[
+            "model_id"
+        ]
+    mark_built(db_engine, derivation.id, kind=MODEL_KIND, run_id=run_id)
+    return model_id, False
+
+
+def _delete_score_derived_rows(db_engine: DictRowPool, model_id: int) -> int:
+    """Delete what was computed from a model's earlier scores; return the rows deleted.
+
+    ``triage.evaluate_model`` upserts only the metrics it is asked for, so a second import
+    with fewer metrics, cuts or Subsets would leave rows of the first scores beside the new
+    ones. The persisted diagnostics describe the earlier list in the same way.
+    """
+    removed = 0
+    with db_engine.connection() as conn:
+        for table in SCORE_DERIVED_TABLES:
+            removed += conn.execute(
+                sql.SQL("delete from {} where model_id = %(m)s").format(
+                    sql.Identifier("triage", table)
+                ),
+                {"m": model_id},
+            ).rowcount
+    return removed
+
+
+class _Written(NamedTuple):
+    """What one split's import wrote, and the rows of earlier scores it deleted."""
+
+    model_id: int
+    predictions: int
+    evaluations: int
+    bias_metrics: int
+    stale_rows_removed: int
+
+
+def _register_split(
+    db_engine: DictRowPool,
+    run_id: str,
+    model_group_id: int,
+    item: _SplitImport,
+    evaluation: _Evaluation,
+    subset_hashes: Sequence[str],
+) -> _Written:
+    """Write one split: its model, its Predictions and their evaluation."""
+    split, derivation = item.split, item.derivation
+    model_id, imported_before = _model_of(db_engine, run_id, model_group_id, item)
+    removed = _delete_score_derived_rows(db_engine, model_id) if imported_before else 0
     # The usage edges keep the Cohort, the labels and both matrices live for GC while the
     # Experiment is not archived (ADR-0017); the predicted model is a root by itself.
     record_use(
@@ -810,7 +901,7 @@ def _register_split(
         bias_ref_groups=bias.get("ref_groups"),
         bias_tau=bias.get("tau", 0.8),
     )
-    return model_id, num_predictions, num_evaluations, num_bias
+    return _Written(model_id, num_predictions, num_evaluations, num_bias, removed)
 
 
 def _date_report(item: _SplitImport, model_id: int) -> list[ImportedDate]:
@@ -858,7 +949,8 @@ def import_predictions(
             rows are registered on; ``None`` takes the Experiment's latest completed Run.
         parameters: descriptive parameters of the external model (its size, its
             library's version). They are the group's hyperparameters and enter its
-            identity: other parameters make another group.
+            identity: other parameters make another group. Pass a version as text, so
+            that ``'3.10'`` and ``'3.1'`` stay two values.
         experiment_config: the Experiment's config. Its ``evaluation`` and ``bias_config``
             blocks are applied as a run applies them. ``None`` evaluates the problem
             type's default metric set and no bias metrics.
@@ -873,6 +965,8 @@ def import_predictions(
         ImportRefused: before anything is written — an unknown Experiment or Run, a
             config of another Experiment, a bad name, parameter or file, a row outside
             the Cohort or the test dates, or a re-import that drops rows scored before.
+        Exception: a failure while writing (a bias or Subset query, the evaluation). The
+            transaction is rolled back and the Run is marked ``failed``.
     """
     if not _NAME.fullmatch(model_group or ""):
         raise ImportRefused(
@@ -892,7 +986,13 @@ def import_predictions(
         )
     frame = assign_splits(_normalize(scores), splits)
     checked = _checked_splits(
-        db_engine, frame, splits, model_type, declared, require_complete
+        db_engine,
+        experiment_hash,
+        frame,
+        splits,
+        model_type,
+        declared,
+        require_complete,
     )
 
     imported_dates = sorted(set(frame.get_column("as_of_date").to_list()))
@@ -905,65 +1005,75 @@ def import_predictions(
             f" it covers ({_listed(skipped)}); {model_type} has no evaluation there"
         )
 
+    # The Run row and its plan are committed first, so a failed import still says what
+    # was attempted. Everything else is one transaction, the Run's 'completed' included.
     run_id = _open_run(db_engine, experiment_hash, profile)
-    report: list[ImportedDate] = []
-    model_ids: list[int] = []
-    num_predictions = num_evaluations = num_bias = 0
-    try:
-        _record_run_plan(
-            db_engine,
-            run_id,
-            {
-                "n_splits": len(checked),
-                "n_matrices": 0,
-                "n_model_groups": 1,
-                "n_models": len(checked),
-                "estimator_types": [model_type],
-                "attempt": {
-                    "imported": {
-                        "model_group": model_group,
-                        "parameters": declared,
-                        "source": source,
-                        "reference_run_id": reference,
-                        "n_rows": frame.height,
-                    }
-                },
-                "compute": {"cpu_count": os.cpu_count(), "profile": profile},
+    _record_run_plan(
+        db_engine,
+        run_id,
+        {
+            "n_splits": len(checked),
+            "n_matrices": 0,
+            "n_model_groups": 1,
+            "n_models": len(checked),
+            "estimator_types": [model_type],
+            "attempt": {
+                "imported": {
+                    "model_group": model_group,
+                    "parameters": declared,
+                    "source": source,
+                    "reference_run_id": reference,
+                    "n_rows": frame.height,
+                }
             },
-        )
-        if evaluation.bias_config is not None:
-            ingest_protected_groups(
-                db_engine, evaluation.bias_config["query"], imported_dates
+            "compute": {"cpu_count": os.cpu_count(), "profile": profile},
+        },
+    )
+    report: list[ImportedDate] = []
+    written: list[_Written] = []
+    try:
+        with db_engine.connection() as conn:
+            # cast: the writers ask a pool only for connection(), which this provides
+            writes = cast(DictRowPool, cast(object, _OneTransaction(conn)))
+            if evaluation.bias_config is not None:
+                ingest_protected_groups(
+                    writes, evaluation.bias_config["query"], imported_dates
+                )
+            subset_hashes = [
+                s["subset_hash"]
+                for s in register_subsets(
+                    writes, evaluation.subsets_config, imported_dates
+                )
+            ]
+            model_group_id = _select_or_insert_model_group(
+                writes,
+                group_hash=_model_group_hash(model_type, declared, []),
+                class_path=model_type,
+                hyperparameters=declared,
+                feature_list=[],
             )
-        subset_hashes = [
-            s["subset_hash"]
-            for s in register_subsets(
-                db_engine, evaluation.subsets_config, imported_dates
-            )
-        ]
-        model_group_id = _select_or_insert_model_group(
-            db_engine,
-            group_hash=_model_group_hash(model_type, declared, []),
-            class_path=model_type,
-            hyperparameters=declared,
-            feature_list=[],
-        )
-        for item in checked:
-            model_id, predictions, evaluations, bias = _register_split(
-                db_engine, run_id, model_group_id, item, evaluation, subset_hashes
-            )
-            model_ids.append(model_id)
-            num_predictions += predictions
-            num_evaluations += evaluations
-            num_bias += bias
-            report += _date_report(item, model_id)
+            for item in checked:
+                split = _register_split(
+                    writes, run_id, model_group_id, item, evaluation, subset_hashes
+                )
+                written.append(split)
+                report += _date_report(item, split.model_id)
+            _mark_run(writes, run_id, "completed")
     except Exception as exc:
         _mark_run(db_engine, run_id, "failed", error=str(exc))
-        logger.error(f"Import Run {run_id[:8]}… failed: {exc}")
+        logger.error(f"Import Run {run_id[:8]}… failed, nothing was written: {exc}")
         raise
 
-    _mark_run(db_engine, run_id, "completed")
     _refresh_leaderboard(db_engine)
+    model_ids = [w.model_id for w in written]
+    num_predictions = sum(w.predictions for w in written)
+    num_evaluations = sum(w.evaluations for w in written)
+    num_removed = sum(w.stale_rows_removed for w in written)
+    if num_removed:
+        logger.info(
+            f"import: deleted {num_removed} evaluation, bias and diagnostic row(s)"
+            f" computed from the earlier scores of {model_type}"
+        )
     incomplete = [d for d in report if d.n_scored < d.n_cohort]
     if incomplete:
         logger.warning(
@@ -986,7 +1096,8 @@ def import_predictions(
         dates=sorted(report, key=lambda d: (d.as_of_date, d.train_end_time)),
         num_predictions=num_predictions,
         num_evaluations=num_evaluations,
-        num_bias_metrics=num_bias,
+        num_bias_metrics=sum(w.bias_metrics for w in written),
         metric_config=dict(evaluation.metric_config),
         skipped_test_dates=skipped,
+        num_stale_rows_removed=num_removed,
     )

@@ -719,13 +719,12 @@ def _insert_model_row(
     train_matrix_artifact_id: str,
     train_end_time: Any | None,
     training_label_timespan: str | None,
-    artifact_uri: str | None,
-    model_size_bytes: int | None,
-    random_seed: int | None,
+    artifact_uri: str,
+    model_size_bytes: int,
+    random_seed: int,
     feature_list: Sequence[str],
     train_duration_ms: int | None = None,
     forecast_quantile: float | None = None,
-    artifact_format: str | None = "joblib",
 ) -> int:
     """INSERT (or reclaim) the ``triage.models`` row; return its ``model_id``.
 
@@ -740,9 +739,6 @@ def _insert_model_row(
     here, not re-derived, just the list the caller passed to ``fit`` (migration 0021, #14).
     Scoring reads it back; ``matrices.feature_names`` is the matrix's build order and differs
     from the fit order whenever the two are not coincidentally equal.
-
-    An imported model (:mod:`triage.adapters.import_predictions`) has no stored estimator:
-    its ``artifact_uri``, ``artifact_format``, size and seed are null.
     """
     with db_engine.connection() as conn:
         model_id = returned_row(
@@ -755,8 +751,7 @@ def _insert_model_row(
                 + " values (%(model_group_id)s, %(model_hash)s, %(run_id)s, %(train_matrix_uuid)s,"
                 + "  cast(%(train_end_time)s as date),"
                 + "  cast(%(training_label_timespan)s as interval), %(artifact_uri)s,"
-                + "  %(artifact_format)s, %(model_size_bytes)s, %(random_seed)s,"
-                + "  %(train_duration_ms)s,"
+                + "  'joblib', %(model_size_bytes)s, %(random_seed)s, %(train_duration_ms)s,"
                 + "  %(feature_list)s, %(forecast_quantile)s)"
                 + " on conflict (model_hash) do update set"
                 + "  run_id = excluded.run_id,"
@@ -774,7 +769,6 @@ def _insert_model_row(
                     "train_end_time": str(train_end_time) if train_end_time else None,
                     "training_label_timespan": training_label_timespan,
                     "artifact_uri": artifact_uri,
-                    "artifact_format": artifact_format,
                     "model_size_bytes": model_size_bytes,
                     "random_seed": random_seed,
                     "train_duration_ms": train_duration_ms,

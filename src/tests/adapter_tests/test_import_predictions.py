@@ -22,6 +22,7 @@ import triage.cli as cli
 from tests.adapter_tests.test_run_orchestration import (
     _CUSTOMERS,
     _LABELS,
+    LABEL_TIMESPAN,
     _experiment_config,
     _seed_source,
 )
@@ -436,7 +437,19 @@ def test_a_second_import_appends_and_the_latest_scores_are_evaluated(experiment)
             ).fetchall()
         }
     assert auc == {0.0}  # the flipped scores rank every positive last
-    assert owner == {second.run_id}
+    # the models stay with the Run that first imported them; the second Run reuses them
+    assert owner == {first.run_id}
+    assert _current(engine, experiment["hash"], first.model_group_id) == 3
+    assert (
+        _count(
+            engine,
+            "select count(*) as n from triage.run_artifacts ra"
+            " join triage.models m on m.model_hash = ra.artifact_id"
+            " where ra.run_id = %(r)s and m.model_id = any(%(m)s)",
+            {"r": second.run_id, "m": first.model_ids},
+        )
+        == 3
+    )
 
 
 def test_a_second_import_that_drops_scored_rows_is_refused(experiment):
@@ -778,3 +791,230 @@ def test_the_downgrade_of_0045_refuses_while_an_import_run_exists(experiment, db
         insert_import_run()
     upgrade_db(dburl=db_url, revision="head")
     insert_import_run()
+
+
+# --------------------------------------------- review of 2026-12-31: six findings
+
+
+def _auc(engine, model_ids: list[int]) -> set[float]:
+    with engine.connection() as conn:
+        return {
+            r["value"]
+            for r in conn.execute(
+                "select value from triage.evaluations where model_id = any(%(m)s)"
+                " and metric = 'auc_roc'",
+                {"m": model_ids},
+            ).fetchall()
+        }
+
+
+def _current(engine, experiment_hash: str, model_group_id: int) -> int:
+    return _count(
+        engine,
+        "select count(*) as n from triage.current_models"
+        " where experiment_hash = %(h)s and model_group_id = %(g)s",
+        {"h": experiment_hash, "g": model_group_id},
+    )
+
+
+def test_two_experiments_on_the_same_matrices_do_not_share_an_imported_model(
+    experiment,
+):
+    """Two configs that write one temporal key as a scalar and as a list are two
+    Experiments (the hash reads the config as written) on the same matrices (a matrix
+    hashes the canonical form). An import into the second must not take the first's
+    models."""
+    engine = experiment["engine"]
+    dates = experiment["test_dates"]
+    config = _experiment_config()
+    config["temporal_config"] = {
+        **config["temporal_config"],
+        "label_timespans": [LABEL_TIMESPAN],
+    }
+    other = run_experiment(
+        engine,
+        config,
+        storage=LocalStorage(),
+        storage_root=experiment["storage"],
+        random_seed=42,
+    ).experiment_hash
+    assert other != experiment["hash"]
+
+    first = import_predictions(engine, experiment["hash"], "Oracle", _scores(dates))
+    second = import_predictions(engine, other, "Oracle", _scores(dates, flip=True))
+
+    # the premise: both imports were registered on the same train matrices
+    with engine.connection() as conn:
+        trains = [
+            {
+                r["train_matrix_uuid"]
+                for r in conn.execute(
+                    "select train_matrix_uuid from triage.models"
+                    " where model_id = any(%(m)s)",
+                    {"m": ids},
+                ).fetchall()
+            }
+            for ids in (first.model_ids, second.model_ids)
+        ]
+    assert trains[0] == trains[1]
+
+    assert not set(first.model_ids) & set(second.model_ids)
+    assert _current(engine, experiment["hash"], first.model_group_id) == 3
+    assert _current(engine, other, second.model_group_id) == 3
+    assert _auc(engine, first.model_ids) == {1.0}
+    assert _auc(engine, second.model_ids) == {0.0}
+    for ids in (first.model_ids, second.model_ids):
+        assert (
+            _count(
+                engine,
+                "select count(*) as n from triage.predictions"
+                " where model_id = any(%(m)s)",
+                {"m": ids},
+            )
+            == 18
+        )
+
+
+def _fail_on_the_second_split(monkeypatch) -> None:
+    import triage.adapters.import_predictions as module
+
+    real = module.evaluate_dates
+    calls = {"n": 0}
+
+    def failing(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("evaluation failed on the second split")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, "evaluate_dates", failing)
+
+
+def test_a_failed_import_writes_nothing_but_its_failed_run(experiment, monkeypatch):
+    engine = experiment["engine"]
+    before = _state(engine)
+    groups = _count(engine, "select count(*) as n from triage.model_groups")
+    _fail_on_the_second_split(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="second split"):
+        import_predictions(
+            engine, experiment["hash"], "Oracle", _scores(experiment["test_dates"])
+        )
+
+    runs, *rest = _state(engine)
+    assert (runs, *rest) == (before[0] + 1, *before[1:])
+    assert _count(engine, "select count(*) as n from triage.model_groups") == groups
+    with engine.connection() as conn:
+        failed = conn.execute(
+            "select status, error from triage.runs where purpose = 'import'"
+        ).fetchall()
+    assert [(r["status"], r["error"]) for r in failed] == [
+        ("failed", "evaluation failed on the second split")
+    ]
+
+
+def test_a_failed_second_import_leaves_the_first_one_current(experiment, monkeypatch):
+    engine = experiment["engine"]
+    dates = experiment["test_dates"]
+    first = import_predictions(engine, experiment["hash"], "Oracle", _scores(dates))
+    _fail_on_the_second_split(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="second split"):
+        import_predictions(
+            engine, experiment["hash"], "Oracle", _scores(dates, flip=True)
+        )
+
+    assert (
+        _count(
+            engine,
+            "select count(*) as n from triage.predictions where model_id = any(%(m)s)",
+            {"m": first.model_ids},
+        )
+        == 18
+    )
+    assert _auc(engine, first.model_ids) == {1.0}
+    assert _current(engine, experiment["hash"], first.model_group_id) == 3
+
+
+@pytest.mark.parametrize("how", ["a date with no score", "a split left out"])
+def test_a_second_import_scores_every_date_the_first_one_did(experiment, how):
+    engine = experiment["engine"]
+    dates = experiment["test_dates"]
+    import_predictions(engine, experiment["hash"], "Oracle", _scores(dates))
+    before = _state(engine)
+    if how == "a split left out":
+        scores = _scores(dates[1:], flip=True)
+    else:
+        scores = _scores(dates, flip=True).with_columns(
+            pl.when(pl.col("as_of_date") == dates[0])
+            .then(None)
+            .otherwise(pl.col("score"))
+            .alias("score")
+        )
+    with pytest.raises(ImportRefused, match="6 row.*keep the score of the earlier"):
+        import_predictions(engine, experiment["hash"], "Oracle", scores)
+    assert _state(engine) == before
+
+
+def test_a_second_import_leaves_no_row_computed_from_the_earlier_scores(
+    experiment, triage
+):
+    """The first import evaluates at the config's cut and gets crosstabs; the second
+    brings other scores and no config. No evaluation, bias row or persisted diagnostic
+    of the first scores may stay."""
+    engine = experiment["engine"]
+    dates = experiment["test_dates"]
+    config = _experiment_config()
+    config["evaluation"] = {"metrics": ["precision@"], "thresholds": ["2_abs"]}
+    first = import_predictions(
+        engine, experiment["hash"], "Oracle", _scores(dates), experiment_config=config
+    )
+    triage("postmodel", "crosstabs", str(first.model_ids[-1]), "-p", "2_abs")
+    stored = "select count(*) as n from triage.crosstabs where model_id = any(%(m)s)"
+    assert _count(engine, stored, {"m": first.model_ids}) > 0
+
+    second = import_predictions(
+        engine, experiment["hash"], "Oracle", _scores(dates, flip=True)
+    )
+
+    assert second.model_ids == first.model_ids
+    with engine.connection() as conn:
+        evaluated = {
+            (r["metric"], r["parameter"])
+            for r in conn.execute(
+                "select distinct metric, parameter from triage.evaluations"
+                " where model_id = any(%(m)s)",
+                {"m": first.model_ids},
+            ).fetchall()
+        }
+    assert ("precision@", "2_abs") not in evaluated
+    assert ("auc_roc", "") in evaluated
+    assert _auc(engine, first.model_ids) == {0.0}
+    assert _count(engine, stored, {"m": first.model_ids}) == 0
+
+
+def test_a_sql_source_whose_first_rows_have_no_score(experiment, tmp_path):
+    """150 rows, the first 120 without a score: a type read from the first rows only
+    would be wrong for the rest."""
+    query = tmp_path / "scores.sql"
+    query.write_text(
+        "select g::bigint as entity_id, date '2014-01-01' as as_of_date,"
+        " case when g > 120 then 0.5::float8 end as score"
+        " from generate_series(1, 150) as g order by g"
+    )
+    frame = read_scores(experiment["engine"], query)
+    assert frame.height == 150
+    assert frame.get_column("score").null_count() == 120
+    assert frame.schema["score"] == pl.Float64
+
+
+def test_a_parameter_value_is_kept_as_written():
+    """3.10 and 3.1 are two library versions, so two model groups."""
+    assert cli._import_parameters(["library_version=3.10", "size=3", "eps=1e3"]) == {
+        "library_version": "3.10",
+        "size": "3",
+        "eps": "1e3",
+    }
+    assert cli._import_parameters(["library_version=3.1"]) != cli._import_parameters(
+        ["library_version=3.10"]
+    )
