@@ -91,6 +91,11 @@ anywhere in `pyproject.toml` or `src/` (grep-verified 2026-07-03). Note for
 Phase 3: `scikit-survival` (classical survival analysis) does **not** violate
 this exclusion.
 
+`.out-of-scope/multi-class.md` (2026-12-31) is honored: `problem_types.PROBLEM_TYPES`
+holds four types, and a classification run refuses a label with more than two
+values (`labels._reject_non_binary_labels`) and a classifier fitted on more than
+two classes (`model.reject_multiclass`).
+
 ## Flags for the maintainer (decisions, not defects)
 
 1. **Audition dual surface.** ~~Needs a call.~~ **CLOSED 2026-07-05 — retired**

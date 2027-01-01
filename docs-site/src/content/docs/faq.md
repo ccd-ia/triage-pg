@@ -96,6 +96,14 @@ label coded 1/2, 0/2 or -1/1 is refused, because the metrics count `outcome > 0`
 as the positive and take the base rate as the mean of `outcome`. See
 [configuration](/triage-pg/reference/configuration/#label_config).
 
+A multi-class problem type is out of scope
+([`.out-of-scope/multi-class.md`](https://github.com/ccd-ia/triage-pg/blob/main/.out-of-scope/multi-class.md)).
+If you already have a multi-class model trained elsewhere, you can still evaluate
+it here: run one binary experiment per category, then import the model's
+probability of that category as its score, one
+[`triage import-predictions`](/triage-pg/reference/cli/#import-a-model-trained-elsewhere)
+per category.
+
 ---
 
 ## My run fails with missing history periods.

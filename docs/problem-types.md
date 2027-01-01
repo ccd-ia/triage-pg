@@ -59,6 +59,11 @@ values, or when a fitted classifier has more than two classes. Until this check,
 finished and its numbers described "the largest class label against the rest". To rank by one
 category, write a 0/1 label for that category and run one experiment per category.
 
+Multi-class is not a fifth problem type and is not planned ([`.out-of-scope/multi-class.md`](../.out-of-scope/multi-class.md),
+decided 2026-12-31). A multi-class model trained outside triage-pg can be evaluated per category:
+import the probability of each category as the score of a model group in that category's binary
+experiment, with `triage import-predictions` ([ADR-0038](adr/0038-imported-models-one-experiment-no-estimator.md)).
+
 **The outcome must be 0 or 1.** A two-valued label in another coding (1/2, 0/2, -1/1) is rejected
 when the labels are built. The metrics read the outcome as 0/1: precision@k counts `outcome > 0` as
 the positive and the base rate is the mean of `outcome`, so another coding gives wrong numbers
