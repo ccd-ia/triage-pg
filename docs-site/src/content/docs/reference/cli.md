@@ -393,7 +393,9 @@ are the `--param` pairs; and one model per split, with no stored estimator. A
 row belongs to the split that tests its `as_of_date`. The splits and their
 matrices are those of a reference Run of the Experiment: its latest completed
 Run, or the one `--run` names. When two splits test the same date, add a
-`train_end_time` column that names the split of each row.
+`train_end_time` column that names the split of each row. The models belong
+to that Experiment. The same group name imported into another Experiment makes
+other models, also when the two Experiments are built on the same matrices.
 
 **What is checked.** Every row must be an `(entity_id, as_of_date)` of the
 Experiment's Cohort at one of its test dates; a row outside it stops the
@@ -417,9 +419,16 @@ its own cuts, or the imported group has no row at them.
 
 **Importing again.** A second import of the same group and parameters appends
 predictions under the same models, and every reader takes the latest score of
-a row. The second file must score every row the first one did. Otherwise the
-import is refused, because the rows it dropped would keep their old score
-and be ranked with the new ones.
+a row. The second file must score every row those models already hold, at
+every date and in every split. Otherwise the import is refused, because the
+rows it dropped would keep their old score and be ranked with the new ones.
+The evaluation, bias and diagnostic rows computed from the earlier scores are
+deleted, and the new scores are evaluated. Pass `--config` again if the first
+import had it, and run again the `postmodel` commands you need.
+
+**A failed import.** The models, predictions and evaluations of an import are
+written in one transaction. When a bias or Subset query fails, or the
+evaluation does, the Run is marked `failed` and nothing else is kept.
 
 **What refuses an imported model.** The commands that need the fitted
 estimator exit with code 2 and say why: `triage score`, `triage predictlist`,
@@ -437,7 +446,7 @@ list in the terms of that Run, whatever the external model itself read.
 | `--experiment, -e <hash>` | The Experiment the scores answer. A unique prefix is enough. Optional with `--config`. |
 | `--config <yaml>` | The Experiment's config, for its `evaluation` and `bias_config` blocks. |
 | `--run <id>` | The reference Run. Default: the Experiment's latest completed Run. |
-| `--param KEY=VALUE` | A parameter that describes the model, such as its size or its library's version. Repeatable. Other values make another model group. |
+| `--param KEY=VALUE` | A parameter that describes the model, such as its size or its library's version. Repeatable. The value is kept as text, so `3.10` and `3.1` are two versions. Other values make another model group. |
 | `--require-complete` | Refuse the file when a Cohort row of an imported date has no score. |
 | `--json` | The Run, the models and the counts per date as JSON. |
 

@@ -88,6 +88,10 @@ _Avoid_: user object, session, account
 A scoring-only invocation of a trained model at a prediction date (`triage score`) — no labels, no evaluation at scoring time; appends Predictions under run purpose `forward_score`. The recurring unit of monitoring.
 _Avoid_: predictlist (the inherited alias), inference job, retrain
 
+**Imported model**:
+A model whose test scores were computed outside triage-pg and registered against one Experiment's Cohort, labels and splits (`triage import-predictions`); it has Predictions and evaluations, and no fitted estimator.
+_Avoid_: external model (`external.` is the prefix of its model group's `model_type`), Path B model, uploaded predictions
+
 **Reference window**:
 The pinned `scored_at` window a deployed model group's score distribution is compared against for drift — by convention its validation period; pinned, never rolling, so drift is always "versus what we validated".
 _Avoid_: baseline (ambiguous), training window, rolling average
@@ -151,6 +155,7 @@ _Avoid_: history cache, target-history store
 - A **Submission** records that a **Principal** asked a **Project** to run an **Experiment**; the resulting Run and **Predictions** live in the **Project** database — the **Registry** keeps only the audit row.
 - **Forward scores** append **Predictions** over time; monitoring compares each scoring window against the model group's **Reference window** (drift) and re-evaluates once labels arrive (realized outcomes). Survival experiments are evaluated by **C-index** on the same ranking spine.
 - Fairness reads **Predictions** grouped by **Protected group** (with τ verdicts); the **Fairness tree** routes attention to the disparity that matters for the intervention. A **Subset** re-runs every metric with the slice as the population. **Crosstabs** and **Error trees** are persisted diagnostics computed once from the Matrix (`triage postmodel`), read by CLI and dashboard alike.
+- An **Imported model** belongs to one **Experiment** and to one of its splits; its **Run** has purpose `import`, and its **Predictions** are placed on the matrices of an earlier **Run** of that **Experiment**. Each imported row must be in the **Cohort**; whether its score respects the **as_of_date** cannot be checked.
 - A **Matrix** is assembled from one **Feature slice** per **as_of_date**; a slice is computed once and shared by every Matrix, **Run** and **Experiment** whose featurizer config, cohort query and **Source versions** match.
 - A **Matrix** with a history query also reads one **History slice** per **as_of_date**, shared the same way as a **Feature slice** while the history query, cohort query and **Source versions** match.
 - A **History period** belongs to an **Experiment**'s target history. **Common rows** are a **Subset** built from the model groups of one **Experiment**. **Coverage** is reported beside every group comparison and decides whether **Common rows** are needed.
@@ -158,6 +163,7 @@ _Avoid_: history cache, target-history store
 ## Flagged ambiguities
 
 - "model" was used for both a trained estimator artifact and a *model group* (a hyperparameter configuration shared across time splits) — keep them distinct: **model** = one trained artifact; **model group** = the configuration shared across temporal splits.
+- "model" as "one trained artifact" has one exception: an **Imported model** holds scores and no artifact. Say "imported model" when the difference matters (forward scoring, retraining and `postmodel structure` refuse it).
 - "featurizer" names both the repo/engine and the act of feature generation — reserve **featurizer** for the engine; use "feature generation" for the activity.
 
 ## Example dialogue
