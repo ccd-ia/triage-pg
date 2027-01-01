@@ -5,7 +5,7 @@ model, a policy) still produces one score per ``(entity_id, as_of_date)``, which
 score → rank → evaluate spine reads (ADR-0010). :func:`import_predictions` registers such
 scores against an existing Experiment, so in-PG evaluation, audition, the bias metrics and
 the diagnostics read them next to the models triage-pg trained, on the same labels, rows
-and cuts.
+and cuts. ADR-0038 records the choices below and what each one rejected.
 
 What an import is
 -----------------
